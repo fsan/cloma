@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:,">
+  <title>cloma network inspector</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">◈</span>
+      <span class="brand-name">cloma</span>
+      <span class="brand-sub">network inspector</span>
+    </div>
+    <div class="topbar-right">
+      <span id="conn-state" class="conn conn-connecting" role="status">
+        <span class="conn-dot" aria-hidden="true"></span><span id="conn-label">connecting</span>
+      </span>
+      <span id="endpoint" class="endpoint"></span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Sandboxes">
+      <div class="sidebar-head">
+        <h2>Sandboxes</h2>
+        <button id="refresh" class="btn btn-ghost" type="button">Refresh</button>
+      </div>
+      <div id="sandbox-list" class="sandbox-list"></div>
+      <div id="policy-note" class="policy-note hidden" role="note"></div>
+      <div class="sidebar-foot">
+        <span class="muted">Inspect with</span>
+        <code>cloma net watch</code>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section class="kpis" aria-label="Network summary">
+        <div class="stat">
+          <div class="stat-label">Connections</div>
+          <div class="stat-value" id="kpi-connections">0</div>
+          <div class="stat-sub" id="kpi-connections-sub">no active flows</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Inbound</div>
+          <div class="stat-value" id="kpi-inbound">0</div>
+          <div class="stat-sub">accepted connections</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Outbound</div>
+          <div class="stat-value" id="kpi-outbound">0</div>
+          <div class="stat-sub">initiated by sandbox</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Sent</div>
+          <div class="stat-value" id="kpi-sent">0B</div>
+          <div class="stat-sub">across active flows</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Received</div>
+          <div class="stat-value" id="kpi-recv">0B</div>
+          <div class="stat-sub">across active flows</div>
+        </div>
+        <div class="stat stat-alert">
+          <div class="stat-label">Blocked hosts</div>
+          <div class="stat-value" id="kpi-blocked">0</div>
+          <div class="stat-sub" id="kpi-blocked-sub">no denials recorded</div>
+        </div>
+      </section>
+
+      <section class="filters" aria-label="Filters">
+        <label class="search">
+          <span class="visually-hidden">Filter by host, process or address</span>
+          <input id="search" type="search" placeholder="Filter host, process, address…" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="seg" role="group" aria-label="Direction">
+          <button type="button" data-direction="" aria-pressed="true">All</button>
+          <button type="button" data-direction="inbound" aria-pressed="false">Inbound</button>
+          <button type="button" data-direction="outbound" aria-pressed="false">Outbound</button>
+          <button type="button" data-direction="listen" aria-pressed="false">Listening</button>
+        </div>
+        <div class="toolbar">
+          <button id="pause" class="btn" type="button" aria-pressed="false">Pause</button>
+          <label class="check">
+            <input id="autoscroll" type="checkbox" checked>
+            <span>Autoscroll</span>
+          </label>
+          <button id="clear" class="btn" type="button">Clear</button>
+        </div>
+      </section>
+
+      <section class="panels">
+        <section class="panel log-panel" aria-label="Live event stream">
+          <div class="panel-head">
+            <h2>Live stream</h2>
+            <span id="event-count" class="panel-meta">0 events</span>
+          </div>
+          <div id="log" class="log" role="log" aria-live="polite" aria-relevant="additions"></div>
+        </section>
+
+        <section class="panel table-panel" aria-label="Network detail">
+          <div class="tabs" role="tablist" aria-label="Detail view">
+            <button id="tab-flows" class="tab" type="button" role="tab" aria-selected="true" aria-controls="flows-view">
+              Connections <span id="flows-count" class="tab-count">0</span>
+            </button>
+            <button id="tab-hosts" class="tab" type="button" role="tab" aria-selected="false" aria-controls="hosts-view">
+              Hosts <span id="hosts-count" class="tab-count">0</span>
+            </button>
+          </div>
+
+          <div id="flows-view" class="table-wrap" role="tabpanel" aria-labelledby="tab-flows">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Dir</th>
+                  <th scope="col">Sandbox</th>
+                  <th scope="col">Proto</th>
+                  <th scope="col">State</th>
+                  <th scope="col">Local</th>
+                  <th scope="col">Peer</th>
+                  <th scope="col">Process</th>
+                  <th scope="col">Service</th>
+                  <th scope="col" class="num">Sent</th>
+                  <th scope="col" class="num">Received</th>
+                </tr>
+              </thead>
+              <tbody id="flows-body"></tbody>
+            </table>
+            <div id="flows-empty" class="empty hidden">No active connections match the filters.</div>
+          </div>
+
+          <div id="hosts-view" class="table-wrap hidden" role="tabpanel" aria-labelledby="tab-hosts">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Verdict</th>
+                  <th scope="col">Sandbox</th>
+                  <th scope="col">Host</th>
+                  <th scope="col">Proxy</th>
+                  <th scope="col">Rule</th>
+                  <th scope="col">Reason</th>
+                  <th scope="col" class="num">Count</th>
+                  <th scope="col">Last seen</th>
+                </tr>
+              </thead>
+              <tbody id="hosts-body"></tbody>
+            </table>
+            <div id="hosts-empty" class="empty hidden">No host decisions recorded yet.</div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

@@ -96,6 +96,10 @@ cloma list
 # Run health checks
 cloma doctor
 
+# Inspect inbound and outbound sandbox traffic
+cloma net serve        # web UI + HTTP API at http://127.0.0.1:8787
+cloma net watch        # streaming console log
+
 # Update to the latest release
 cloma update
 ```
@@ -388,6 +392,131 @@ Host ports and domains are both sandbox-scoped sbx network rules. On the
 legacy `docker sandbox` plugin, host ports go through the sandbox proxy while
 domain deny falls back to a best-effort in-sandbox `sbx policy` call, warning
 if neither mechanism works.
+
+### Network inspection (`cloma net`)
+
+`cloma net` is cloma's network inspection layer. It merges two complementary
+sources into one live stream:
+
+- **Live sockets** read inside each running sandbox (`ss`, or `/proc/net` as a
+  fallback), showing each connection's direction, local and peer addresses,
+  owning process, socket state and byte counters.
+- **The sandbox proxy policy log** (`sbx policy log --json`), showing the
+  external hosts a sandbox contacted, whether the request was allowed or
+  blocked, the matching rule and reason, and the request count.
+
+Inspection is read-only. It never changes sandbox network rules or host
+networking, and it only samples sandboxes the CLI reports as running (so it
+cannot wake a stopped sandbox).
+
+#### Streaming console
+
+```bash
+# Every cloma-managed sandbox
+cloma net watch
+
+# One sandbox, outbound only
+cloma net watch cloma-demo --direction outbound
+
+# Filter by host, process, address or rule; machine-readable output
+cloma net watch --q anthropic
+cloma net watch --json
+
+# Attach to a running `cloma net serve` instead of capturing locally
+cloma net watch --api http://127.0.0.1:8787
+```
+
+Example output:
+
+```text
+14:02:11 cloma-demo OUT    tcp 192.168.64.2:52134 -> 104.18.32.7:443 node(214) https ↑1.2kB ↓9.0kB
+14:02:11 cloma-demo ALLOW  api.anthropic.com forward ×1 (8 total) rule=domain-allowed
+14:02:12 cloma-demo IN     tcp 192.168.64.1:50122 -> 192.168.64.2:3080 node(214) dsh
+14:02:12 cloma-demo BLOCK  blocked.example.com transparent ×1 (3 total) rule=domain-blocked policy
+14:02:14 cloma-demo CLOSE  tcp 192.168.64.2:52134 -> 104.18.32.7:443 node(214) https ↑1.2kB ↓9.0kB closed
+```
+
+Colors are used only on a terminal; `--json` emits one JSON event per line,
+and `NO_COLOR=1` or `--no-color` disables ANSI colors.
+
+#### Web UI and HTTP API
+
+```bash
+cloma net serve                       # http://127.0.0.1:8787
+cloma net serve --open                # also open the browser
+cloma net serve --interval 1s         # sample sockets more often
+cloma net serve --no-policy           # sockets only (no policy log)
+cloma net serve --sandbox cloma-demo  # observe one sandbox
+```
+
+The server binds to `127.0.0.1` by default. Binding to any other interface
+requires `--token`, which clients pass as `Authorization: Bearer <token>` or a
+`?token=` query parameter (`--open` adds it to the URL it opens). The embedded
+UI assets are public; everything under `/api/` requires the token. When
+exposing the server beyond loopback, put it behind a TLS tunnel or a trusted
+network — the token travels in clear text otherwise.
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/health` | Version, uptime, store and subscriber counts |
+| `GET /api/sandboxes` | Per-sandbox connection, listener and host counts |
+| `GET /api/flows` | Active connections |
+| `GET /api/hosts` | Proxy decisions per host (allowed and blocked) |
+| `GET /api/events` | Retained events (`since`, `limit`) |
+| `GET /api/stream` | Server-Sent Events stream of new events |
+| `GET /` | Embedded web UI (live log, connections and hosts tables) |
+
+`/api/flows`, `/api/hosts`, `/api/events` and `/api/stream` accept `sandbox=`
+and `q=` filters. The flow endpoints also accept `direction=` (`inbound`,
+`outbound`, `listen`, `loopback`), the host endpoints accept `verdict=`
+(`allowed`, `blocked`), and `/api/events`/`/api/stream` accept `kind=`. Values
+may be repeated or comma-separated. The SSE stream honours `Last-Event-ID`, so
+a reconnecting client resumes without gaps; add `since=0` to replay the
+retained history before streaming live (otherwise it starts at the current
+end):
+
+```bash
+# Watch one sandbox's outbound traffic from a script
+curl -N 'http://127.0.0.1:8787/api/stream?sandbox=cloma-demo&direction=outbound'
+
+# Recent blocked host decisions
+curl 'http://127.0.0.1:8787/api/hosts?verdict=blocked'
+```
+
+#### One-shot tables
+
+```bash
+# Active connections in running sandboxes
+cloma net flows
+cloma net flows --listeners           # include listening sockets
+cloma net flows cloma-demo --json
+
+# Hosts contacted, according to the proxy policy log
+cloma net hosts
+cloma net hosts --verdict blocked
+cloma net hosts --json
+```
+
+#### What it can and cannot see
+
+- It reports **flow metadata, not payloads**: addresses, ports, processes,
+  states, byte totals and policy verdicts. There is no TLS interception.
+- Hostnames for proxied HTTP(S) traffic come from `sbx policy log`. Other
+  egress (for example non-HTTP TCP or UDP shown as proxy type `network`) may
+  appear as IP addresses.
+- The policy log requires the standalone `sbx` CLI. On the legacy
+  `docker sandbox` backend, `cloma net` still shows live connections and
+  reports that host decisions are unavailable.
+- The preferred in-sandbox collector is `ss` from iproute2. If it is missing,
+  the `/proc/net` fallback still reports connections and states, but byte
+  counters are absent and process names come from a `/proc/<pid>/fd` scan.
+- Sampling uses one `exec` per running sandbox per interval; raise `--interval`
+  on hosts with many sandboxes or busy CLIs.
+- The event history is kept in memory (10,000 events) and resets when the
+  server restarts. Use `--json`, `/api/events`, or the SSE stream to retain it
+  externally.
+
+### Agent-specific configuration
 
 When `--agent grok` is used, cloma writes a `~/.grok/config.toml` inside the
 sandbox pointing Grok Build at the host Ollama instance (OpenAI-compatible
@@ -1043,6 +1172,11 @@ agent — after the agent's generated configuration has been written. Template
 files therefore win over generated config, and changes to the template on the
 host take effect on the next `cloma run`.
 
+Each launch stages into a fresh writable directory under `/tmp` inside the
+sandbox. That keeps resuming an existing sandbox working even when
+`$HOME/.cloma` is a read-only mount, and means a previous payload never has to
+be removed before the new one is unpacked.
+
 When a sandbox already has a template recorded, later runs without
 `--template` keep using it. Pass `--no-template` to clear it.
 
@@ -1153,7 +1287,8 @@ cloma doctor
 cloma/
 ├── cmd/cloma/main.go          # Entry point
 ├── internal/
-│   ├── cmd/                   # Cobra commands (run, clean, list, doctor, app, ...)
+│   ├── cmd/                   # Cobra commands (run, net, clean, list, doctor, app, ...)
+│   ├── netmon/                # Network inspection: collectors, policy log, HTTP API, web UI
 │   ├── sandbox/               # sbx/docker sandbox ops + embedded start-agent.sh
 │   ├── workspace/             # Workspace resolution, naming, random, tmpfs
 │   ├── ollama/                # Ollama connectivity

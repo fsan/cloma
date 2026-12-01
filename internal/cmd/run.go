@@ -341,8 +341,10 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// that anyway. The payload is replaced on every run so edits to the
 	// template on the host take effect, and so template files keep winning
 	// over generated configuration.
+	var stagedTemplateDir string
 	if tpl != nil {
-		if err := sandbox.StageTemplate(sandboxName, tpl); err != nil {
+		stagedTemplateDir, err = sandbox.StageTemplate(sandboxName, tpl)
+		if err != nil {
 			return err
 		}
 		info := &sandbox.TemplateInfo{
@@ -417,7 +419,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		// start-agent.sh overlays this staged payload onto $HOME immediately
 		// before starting the agent, after generated config is written.
 		envVars = append(envVars,
-			fmt.Sprintf("CLOMA_TEMPLATE_DIR=%s", sandbox.TemplateStageDir),
+			fmt.Sprintf("CLOMA_TEMPLATE_DIR=%s", stagedTemplateDir),
 			fmt.Sprintf("CLOMA_TEMPLATE_NAME=%s", tpl.Name),
 		)
 	}

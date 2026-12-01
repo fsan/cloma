@@ -1,0 +1,733 @@
+// cloma network inspector — web UI.
+//
+// Plain ES2017, no build step. Data comes from the same-origin JSON API and
+// a Server-Sent Events stream; all dynamic text is inserted with
+// textContent, never innerHTML.
+
+(function () {
+  'use strict';
+
+  var MAX_LOG_LINES = 600;
+  var MAX_TABLE_ROWS = 500;
+  var REFRESH_MS = 3000;
+
+  var state = {
+    sandbox: '',
+    direction: '',
+    query: '',
+    paused: false,
+    autoscroll: true,
+    tab: 'flows',
+    sandboxes: [],
+    flows: [],
+    hosts: [],
+    lastSeq: 0,
+    eventCount: 0,
+    policyEnabled: true,
+    stream: null,
+    errorsShown: {},
+  };
+
+  var token = new URLSearchParams(window.location.search).get('token') || '';
+  var els = {};
+
+  // ---- DOM helpers ------------------------------------------------------
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function chip(text, className) {
+    return el('span', 'chip ' + className, text);
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function setConn(status, label) {
+    els.connState.className = 'conn conn-' + status;
+    els.connLabel.textContent = label;
+  }
+
+  // ---- Formatting -------------------------------------------------------
+
+  function fmtTime(value) {
+    var date = value ? new Date(value) : null;
+    if (!date || isNaN(date.getTime())) return '--:--:--';
+    return date.toLocaleTimeString([], { hour12: false });
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1000) return n + 'B';
+    var units = ['kB', 'MB', 'GB', 'TB'];
+    var value = n;
+    var i = -1;
+    do {
+      value /= 1000;
+      i++;
+    } while (value >= 1000 && i < units.length - 1);
+    return (value >= 100 ? value.toFixed(0) : value.toFixed(1)) + units[i];
+  }
+
+  function fmtAgo(value) {
+    var date = value ? new Date(value) : null;
+    if (!date || isNaN(date.getTime())) return '—';
+    var seconds = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000));
+    if (seconds < 2) return 'just now';
+    if (seconds < 60) return seconds + 's ago';
+    var minutes = Math.round(seconds / 60);
+    if (minutes < 60) return minutes + 'm ago';
+    var hours = Math.round(minutes / 60);
+    if (hours < 48) return hours + 'h ago';
+    return date.toLocaleDateString();
+  }
+
+  function fmtEndpoint(ep) {
+    if (!ep) return '*:*';
+    var host = ep.host || '*';
+    if (host.indexOf(':') !== -1 && host.charAt(0) !== '[') host = '[' + host + ']';
+    return host + ':' + (ep.port || '*');
+  }
+
+  // Prefer the annotated hostname (host.docker.internal, localhost) over the
+  // raw peer IP when showing a remote endpoint.
+  function fmtRemote(flow) {
+    if (!flow.remote) return '*:*';
+    if (flow.host && flow.host !== flow.remote.host) {
+      var host = flow.host;
+      if (host.indexOf(':') !== -1 && host.charAt(0) !== '[') host = '[' + host + ']';
+      return host + ':' + (flow.remote.port || '*');
+    }
+    return fmtEndpoint(flow.remote);
+  }
+
+  function dirLabel(direction) {
+    switch (direction) {
+      case 'inbound': return 'IN';
+      case 'outbound': return 'OUT';
+      case 'listen': return 'LISTEN';
+      case 'loopback': return 'LOOP';
+      default: return String(direction || 'FLOW').toUpperCase();
+    }
+  }
+
+  function dirChip(direction) {
+    return chip(dirLabel(direction), 'chip-' + (direction || 'loopback'));
+  }
+
+  function verdictChip(verdict) {
+    return chip(verdict === 'blocked' ? 'BLOCKED' : 'ALLOWED',
+      verdict === 'blocked' ? 'chip-blocked' : 'chip-allowed');
+  }
+
+  // ---- API --------------------------------------------------------------
+
+  function withParams(path, params) {
+    var url = new URL(path, window.location.origin);
+    Object.keys(params || {}).forEach(function (key) {
+      var value = params[key];
+      if (value === undefined || value === null || value === '') return;
+      url.searchParams.set(key, value);
+    });
+    return url.toString();
+  }
+
+  function authFetch(path, params) {
+    var headers = {};
+    if (token) headers.Authorization = 'Bearer ' + token;
+    return fetch(withParams(path, params), { headers: headers, cache: 'no-store' });
+  }
+
+  function filterParams() {
+    var params = {};
+    if (state.sandbox) params.sandbox = state.sandbox;
+    if (state.direction) params.direction = state.direction;
+    if (state.query) params.q = state.query;
+    if (token) params.token = token;
+    return params;
+  }
+
+  function getJSON(path, params) {
+    return authFetch(path, params).then(function (response) {
+      if (response.status === 401) {
+        var err = new Error('unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return response.json();
+    });
+  }
+
+  // ---- Data refresh -----------------------------------------------------
+
+  var refreshing = false;
+
+  function refreshData() {
+    if (refreshing) return Promise.resolve();
+    refreshing = true;
+    var params = filterParams();
+    return Promise.all([
+      getJSON('/api/flows', params),
+      getJSON('/api/hosts', params),
+      getJSON('/api/sandboxes', {}),
+    ]).then(function (results) {
+      state.flows = results[0].flows || [];
+      state.hosts = results[1].hosts || [];
+      state.sandboxes = results[2].sandboxes || [];
+      renderAll();
+    }).catch(function (err) {
+      if (err && err.status === 401) {
+        setConn('error', 'unauthorized');
+        noteError('unauthorized', 'API token missing or invalid — open the URL printed by `cloma net serve`.');
+      }
+    }).then(function () {
+      refreshing = false;
+    });
+  }
+
+  function noteError(key, message) {
+    if (state.errorsShown[key]) return;
+    state.errorsShown[key] = true;
+    appendLog({
+      time: new Date().toISOString(),
+      kind: 'error',
+      message: message,
+    });
+  }
+
+  // ---- Rendering: sidebar ----------------------------------------------
+
+  function renderSidebar() {
+    clear(els.sandboxList);
+
+    var all = el('button', 'sandbox-item');
+    all.type = 'button';
+    all.setAttribute('aria-pressed', state.sandbox === '' ? 'true' : 'false');
+    var allTop = el('div', 'sandbox-top');
+    allTop.appendChild(el('span', 'status-dot status-running'));
+    allTop.appendChild(el('span', 'sandbox-name', 'All sandboxes'));
+    all.appendChild(allTop);
+    var allMeta = el('div', 'sandbox-meta');
+    allMeta.appendChild(el('span', null, state.sandboxes.length + ' observed'));
+    all.appendChild(allMeta);
+    all.addEventListener('click', function () { selectSandbox(''); });
+    els.sandboxList.appendChild(all);
+
+    var sorted = state.sandboxes.slice().sort(function (a, b) {
+      var ar = a.status === 'running' ? 0 : 1;
+      var br = b.status === 'running' ? 0 : 1;
+      if (ar !== br) return ar - br;
+      return a.name.localeCompare(b.name);
+    });
+
+    sorted.forEach(function (sb) {
+      var button = el('button', 'sandbox-item');
+      button.type = 'button';
+      button.setAttribute('aria-pressed', state.sandbox === sb.name ? 'true' : 'false');
+      button.title = sb.name + (sb.error ? '\n' + sb.error : '');
+
+      var top = el('div', 'sandbox-top');
+      var dotClass = 'status-dot ';
+      if (sb.error) dotClass += 'status-error';
+      else if (sb.status === 'running') dotClass += 'status-running';
+      else dotClass += 'status-stopped';
+      top.appendChild(el('span', dotClass));
+      top.appendChild(el('span', 'sandbox-name', sb.name));
+      button.appendChild(top);
+
+      var meta = el('div', 'sandbox-meta');
+      if (sb.agent) meta.appendChild(el('span', null, sb.agent));
+      if (sb.status && sb.status !== 'running') meta.appendChild(el('span', null, sb.status));
+      if (sb.connections || sb.listeners) {
+        meta.appendChild(el('span', null, sb.connections + ' conn'));
+        if (sb.listeners) meta.appendChild(el('span', null, sb.listeners + ' listen'));
+      }
+      if (sb.bytes_sent || sb.bytes_received) {
+        meta.appendChild(el('span', null, '↑' + fmtBytes(sb.bytes_sent) + ' ↓' + fmtBytes(sb.bytes_received)));
+      }
+      if (sb.blocked_hosts) {
+        meta.appendChild(el('span', 'blocked', sb.blocked_hosts + ' blocked'));
+      }
+      button.appendChild(meta);
+
+      button.addEventListener('click', function () { selectSandbox(sb.name); });
+      els.sandboxList.appendChild(button);
+    });
+
+    var policyMissing = state.sandboxes.length > 0 && state.sandboxes.every(function (sb) {
+      return sb.policy_supported === false;
+    });
+    els.policyNote.classList.toggle('hidden', !policyMissing);
+    if (policyMissing) {
+      els.policyNote.textContent = state.policyEnabled === false
+        ? 'Host-level decisions are disabled (--no-policy). Live connections are still shown.'
+        : 'Host-level decisions unavailable: the installed sandbox CLI has no network policy log. Live connections are still shown.';
+    }
+  }
+
+  function selectSandbox(name) {
+    if (state.sandbox === name) return;
+    state.sandbox = name;
+    renderSidebar();
+    refreshData();
+    clearLog('Waiting for network events…');
+    connectStream(true);
+  }
+
+  // ---- Rendering: KPIs --------------------------------------------------
+
+  function renderKPIs() {
+    var connections = 0;
+    var inbound = 0;
+    var outbound = 0;
+    var listeners = 0;
+    var sent = 0;
+    var received = 0;
+
+    state.flows.forEach(function (flow) {
+      if (flow.direction === 'listen') {
+        listeners++;
+        return;
+      }
+      connections++;
+      if (flow.direction === 'inbound') inbound++;
+      if (flow.direction === 'outbound') outbound++;
+      sent += Number(flow.bytes_sent) || 0;
+      received += Number(flow.bytes_received) || 0;
+    });
+
+    var blocked = state.hosts.filter(function (h) { return h.verdict === 'blocked'; }).length;
+
+    els.kpiConnections.textContent = connections;
+    els.kpiConnectionsSub.textContent = listeners + (listeners === 1 ? ' listener' : ' listeners');
+    els.kpiInbound.textContent = inbound;
+    els.kpiOutbound.textContent = outbound;
+    els.kpiSent.textContent = fmtBytes(sent);
+    els.kpiRecv.textContent = fmtBytes(received);
+    els.kpiBlocked.textContent = blocked;
+    els.kpiBlockedSub.textContent = blocked ? 'review the Hosts tab' : 'no denials recorded';
+    els.blockedTile.classList.toggle('has-alert', blocked > 0);
+  }
+
+  // ---- Rendering: tables ------------------------------------------------
+
+  function renderFlows() {
+    var body = els.flowsBody;
+    clear(body);
+    var flows = state.flows.slice(0, MAX_TABLE_ROWS);
+
+    flows.forEach(function (flow) {
+      var row = document.createElement('tr');
+
+      var dirCell = document.createElement('td');
+      dirCell.appendChild(dirChip(flow.direction));
+      row.appendChild(dirCell);
+
+      var sandboxCell = el('td', 'sandbox-cell', flow.sandbox || '—');
+      sandboxCell.title = flow.sandbox || '';
+      row.appendChild(sandboxCell);
+
+      row.appendChild(el('td', 'dim', flow.protocol || ''));
+      row.appendChild(el('td', 'dim', flow.state || '—'));
+      row.appendChild(el('td', null, fmtEndpoint(flow.local)));
+      row.appendChild(el('td', null, flow.direction === 'listen' ? '—' : fmtRemote(flow)));
+
+      var proc = flow.process || '—';
+      if (flow.pid) proc += ' (' + flow.pid + ')';
+      row.appendChild(el('td', 'dim', proc));
+      row.appendChild(el('td', 'dim', flow.service || '—'));
+      row.appendChild(el('td', 'num', fmtBytes(flow.bytes_sent)));
+      row.appendChild(el('td', 'num', fmtBytes(flow.bytes_received)));
+
+      body.appendChild(row);
+    });
+
+    els.flowsEmpty.classList.toggle('hidden', flows.length > 0);
+    els.flowsCount.textContent = String(state.flows.length);
+  }
+
+  function renderHosts() {
+    var body = els.hostsBody;
+    clear(body);
+    var hosts = state.hosts.slice(0, MAX_TABLE_ROWS);
+
+    hosts.forEach(function (host) {
+      var row = document.createElement('tr');
+
+      var verdictCell = document.createElement('td');
+      verdictCell.appendChild(verdictChip(host.verdict));
+      row.appendChild(verdictCell);
+
+      var sandboxCell = el('td', 'sandbox-cell', host.sandbox || '—');
+      sandboxCell.title = host.sandbox || '';
+      row.appendChild(sandboxCell);
+
+      row.appendChild(el('td', null, host.host));
+      row.appendChild(el('td', 'dim', host.proxy_type || '—'));
+      row.appendChild(el('td', 'wrap dim', host.rule || '—'));
+      row.appendChild(el('td', 'wrap dim', host.reason || '—'));
+      row.appendChild(el('td', 'num', String(host.count || 0)));
+
+      var seenCell = el('td', 'dim', fmtAgo(host.last_seen));
+      if (host.last_seen) seenCell.title = new Date(host.last_seen).toLocaleString();
+      row.appendChild(seenCell);
+
+      body.appendChild(row);
+    });
+
+    els.hostsEmpty.classList.toggle('hidden', hosts.length > 0);
+    els.hostsCount.textContent = String(state.hosts.length);
+  }
+
+  function renderAll() {
+    renderSidebar();
+    renderKPIs();
+    renderFlows();
+    renderHosts();
+  }
+
+  // ---- Rendering: live log ---------------------------------------------
+
+  function appendLog(event) {
+    var log = els.log;
+    var placeholder = log.querySelector('.log-empty');
+    if (placeholder) placeholder.remove();
+
+    var line = el('div', 'log-line');
+    var kind = event.kind || 'event';
+
+    line.appendChild(el('span', 'log-time', fmtTime(event.time)));
+
+    var sandbox = el('span', 'log-sandbox', event.sandbox || '—');
+    sandbox.title = event.sandbox || '';
+    line.appendChild(sandbox);
+
+    var kindCell = el('span', 'log-kind');
+    kindCell.appendChild(kindChip(event));
+    line.appendChild(kindCell);
+
+    var body = el('span', 'log-body');
+    fillLogBody(body, event);
+    line.appendChild(body);
+
+    if (kind === 'snapshot') line.classList.add('is-quiet');
+    if (kind === 'error') line.classList.add('is-error');
+    if (kind === 'warning') line.classList.add('is-warning');
+
+    log.appendChild(line);
+    while (log.children.length > MAX_LOG_LINES) {
+      log.removeChild(log.firstChild);
+    }
+
+    state.eventCount++;
+    els.eventCount.textContent = state.eventCount + (state.eventCount === 1 ? ' event' : ' events');
+
+    if (state.autoscroll) log.scrollTop = log.scrollHeight;
+  }
+
+  function kindChip(event) {
+    switch (event.kind) {
+      case 'flow.open':
+      case 'flow.accept':
+      case 'flow.listen':
+        return dirChip(event.flow && event.flow.direction ? event.flow.direction : 'outbound');
+      case 'flow.state': return chip('STATE', 'chip-host');
+      case 'flow.close': return chip('CLOSE', 'chip-host');
+      case 'host.allowed': return chip('ALLOW', 'chip-allowed');
+      case 'host.blocked': return chip('BLOCK', 'chip-blocked');
+      case 'snapshot': return chip('SNAP', 'chip-host');
+      case 'warning': return chip('WARN', 'chip-warning');
+      case 'error': return chip('ERROR', 'chip-error');
+      default: return chip(String(event.kind || 'EVENT').toUpperCase(), 'chip-host');
+    }
+  }
+
+  function fillLogBody(body, event) {
+    if (event.flow) {
+      fillFlowBody(body, event);
+      return;
+    }
+    if (event.host) {
+      fillHostBody(body, event);
+      return;
+    }
+    body.appendChild(el('span', null, event.message || ''));
+  }
+
+  function fillFlowBody(body, event) {
+    var flow = event.flow;
+
+    if (flow.direction === 'listen') {
+      body.appendChild(el('span', 'peer', fmtEndpoint(flow.local)));
+    } else if (flow.direction === 'inbound') {
+      body.appendChild(el('span', 'peer', fmtRemote(flow)));
+      body.appendChild(el('span', 'arrow', '→'));
+      body.appendChild(el('span', 'peer', fmtEndpoint(flow.local)));
+    } else {
+      body.appendChild(el('span', 'peer', fmtEndpoint(flow.local)));
+      body.appendChild(el('span', 'arrow', '→'));
+      body.appendChild(el('span', 'peer', fmtRemote(flow)));
+    }
+
+    if (flow.protocol) {
+      body.appendChild(document.createTextNode('  '));
+      body.appendChild(el('span', 'proc', flow.protocol));
+    }
+    if (flow.process) {
+      body.appendChild(document.createTextNode('  '));
+      body.appendChild(el('span', 'proc', flow.process + (flow.pid ? '(' + flow.pid + ')' : '')));
+    }
+    if (flow.service) {
+      body.appendChild(document.createTextNode('  '));
+      body.appendChild(el('span', 'note', flow.service));
+    }
+    if (event.kind === 'flow.close' || flow.bytes_sent || flow.bytes_received) {
+      body.appendChild(el('span', 'bytes',
+        '  ↑' + fmtBytes(flow.bytes_sent) + ' ↓' + fmtBytes(flow.bytes_received)));
+    }
+    if (event.message) {
+      body.appendChild(el('span', 'note', '  ' + event.message));
+    }
+    if (event.kind === 'flow.close' && !event.message) {
+      body.appendChild(el('span', 'note', '  closed'));
+    }
+  }
+
+  function fillHostBody(body, event) {
+    var host = event.host;
+    body.appendChild(el('span', 'peer', host.host));
+    body.appendChild(el('span', 'note', '  ' + (host.verdict || 'seen')));
+    if (host.proxy_type) body.appendChild(el('span', 'proc', '  ' + host.proxy_type));
+    if (host.rule) body.appendChild(el('span', 'note', '  rule=' + host.rule));
+    if (host.reason) body.appendChild(el('span', 'note', '  ' + host.reason));
+    if (host.delta) body.appendChild(el('span', 'bytes', '  ×' + host.delta));
+    if (host.count) body.appendChild(el('span', 'note', ' (' + host.count + ' total)'));
+  }
+
+  // ---- SSE stream -------------------------------------------------------
+
+  // "error" is deliberately absent: EventSource uses that event name for
+  // connection failures, so inspection errors are handled in the same
+  // listener with a data payload check.
+  var STREAM_KINDS = [
+    'snapshot', 'flow.open', 'flow.accept', 'flow.listen', 'flow.state',
+    'flow.close', 'host.allowed', 'host.blocked', 'warning',
+  ];
+
+  function handleStreamEvent(message) {
+    var event;
+    try { event = JSON.parse(message.data); } catch (e) { return; }
+    if (message.lastEventId) {
+      var seq = Number(message.lastEventId);
+      if (seq > state.lastSeq) state.lastSeq = seq;
+    } else if (event.seq && event.seq > state.lastSeq) {
+      state.lastSeq = event.seq;
+    }
+    appendLog(event);
+    scheduleRefresh();
+  }
+
+  // connectStream (re)opens the SSE stream. replay=true asks the server for
+  // the recent event history (used on first load and after filter changes, so
+  // the console starts with context); replay=false resumes after the last
+  // delivered event (used after pausing).
+  function connectStream(replay) {
+    if (state.stream) {
+      state.stream.close();
+      state.stream = null;
+    }
+    if (state.paused) {
+      setConn('connecting', 'paused');
+      return;
+    }
+
+    var params = filterParams();
+    if (replay) {
+      params.since = '0';
+    } else if (state.lastSeq > 0) {
+      params.since = String(state.lastSeq);
+    }
+
+    var stream;
+    try {
+      stream = new EventSource(withParams('/api/stream', params));
+    } catch (e) {
+      setConn('error', 'stream failed');
+      return;
+    }
+    state.stream = stream;
+    setConn('connecting', 'connecting');
+
+    stream.addEventListener('open', function () {
+      setConn('live', 'live');
+    });
+
+    stream.addEventListener('error', function (message) {
+      if (message && message.data) {
+        // A server-sent inspection error (sandbox CLI failure, parse error,
+        // ...), not a transport failure.
+        handleStreamEvent(message);
+        return;
+      }
+      // EventSource retries automatically; reflect the state and let it.
+      setConn('connecting', 'reconnecting');
+    });
+
+    stream.addEventListener('hello', function (message) {
+      var data;
+      try { data = JSON.parse(message.data); } catch (e) { return; }
+      if (data && Array.isArray(data.sandboxes)) {
+        state.sandboxes = data.sandboxes;
+        renderSidebar();
+      }
+      if (data && data.policy === false) {
+        state.policyEnabled = false;
+      }
+    });
+
+    STREAM_KINDS.forEach(function (kind) {
+      stream.addEventListener(kind, handleStreamEvent);
+    });
+  }
+
+  var refreshTimer = null;
+  function scheduleRefresh() {
+    if (refreshTimer) return;
+    refreshTimer = window.setTimeout(function () {
+      refreshTimer = null;
+      refreshData();
+    }, 1200);
+  }
+
+  // ---- UI events --------------------------------------------------------
+
+  function setDirection(direction) {
+    state.direction = direction;
+    Array.prototype.forEach.call(els.segButtons, function (button) {
+      button.setAttribute('aria-pressed', button.dataset.direction === direction ? 'true' : 'false');
+    });
+    refreshData();
+    clearLog('Waiting for network events…');
+    connectStream(true);
+  }
+
+  function setTab(tab) {
+    state.tab = tab;
+    var flows = tab === 'flows';
+    els.tabFlows.setAttribute('aria-selected', flows ? 'true' : 'false');
+    els.tabHosts.setAttribute('aria-selected', flows ? 'false' : 'true');
+    els.flowsView.classList.toggle('hidden', !flows);
+    els.hostsView.classList.toggle('hidden', flows);
+  }
+
+  function togglePause() {
+    state.paused = !state.paused;
+    els.pause.setAttribute('aria-pressed', state.paused ? 'true' : 'false');
+    els.pause.textContent = state.paused ? 'Resume' : 'Pause';
+    if (state.paused) {
+      if (state.stream) { state.stream.close(); state.stream = null; }
+      setConn('connecting', 'paused');
+    } else {
+      connectStream(false);
+      refreshData();
+    }
+  }
+
+  function clearLog(message) {
+    clear(els.log);
+    els.log.appendChild(el('div', 'log-empty', message || 'Waiting for network events…'));
+    state.eventCount = 0;
+    els.eventCount.textContent = '0 events';
+  }
+
+  function init() {
+    els = {
+      connState: document.getElementById('conn-state'),
+      connLabel: document.getElementById('conn-label'),
+      endpoint: document.getElementById('endpoint'),
+      sandboxList: document.getElementById('sandbox-list'),
+      policyNote: document.getElementById('policy-note'),
+      refresh: document.getElementById('refresh'),
+      search: document.getElementById('search'),
+      pause: document.getElementById('pause'),
+      autoscroll: document.getElementById('autoscroll'),
+      clear: document.getElementById('clear'),
+      log: document.getElementById('log'),
+      eventCount: document.getElementById('event-count'),
+      tabFlows: document.getElementById('tab-flows'),
+      tabHosts: document.getElementById('tab-hosts'),
+      flowsView: document.getElementById('flows-view'),
+      hostsView: document.getElementById('hosts-view'),
+      flowsBody: document.getElementById('flows-body'),
+      hostsBody: document.getElementById('hosts-body'),
+      flowsEmpty: document.getElementById('flows-empty'),
+      hostsEmpty: document.getElementById('hosts-empty'),
+      flowsCount: document.getElementById('flows-count'),
+      hostsCount: document.getElementById('hosts-count'),
+      kpiConnections: document.getElementById('kpi-connections'),
+      kpiConnectionsSub: document.getElementById('kpi-connections-sub'),
+      kpiInbound: document.getElementById('kpi-inbound'),
+      kpiOutbound: document.getElementById('kpi-outbound'),
+      kpiSent: document.getElementById('kpi-sent'),
+      kpiRecv: document.getElementById('kpi-recv'),
+      kpiBlocked: document.getElementById('kpi-blocked'),
+      kpiBlockedSub: document.getElementById('kpi-blocked-sub'),
+      blockedTile: document.querySelector('.stat-alert'),
+      segButtons: document.querySelectorAll('.seg button[data-direction]'),
+    };
+
+    els.endpoint.textContent = window.location.host;
+    els.log.appendChild(el('div', 'log-empty', 'Waiting for network events…'));
+
+    els.refresh.addEventListener('click', function () { refreshData(); });
+
+    var searchTimer = null;
+    els.search.addEventListener('input', function () {
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(function () {
+        state.query = els.search.value.trim();
+        refreshData();
+        clearLog('Waiting for network events…');
+        connectStream(true);
+      }, 250);
+    });
+
+    Array.prototype.forEach.call(els.segButtons, function (button) {
+      button.addEventListener('click', function () { setDirection(button.dataset.direction || ''); });
+    });
+
+    els.pause.addEventListener('click', togglePause);
+
+    els.autoscroll.addEventListener('change', function () {
+      state.autoscroll = els.autoscroll.checked;
+      if (state.autoscroll) els.log.scrollTop = els.log.scrollHeight;
+    });
+
+    els.clear.addEventListener('click', function () {
+      clearLog('Log cleared. New events will appear here.');
+    });
+
+    els.tabFlows.addEventListener('click', function () { setTab('flows'); });
+    els.tabHosts.addEventListener('click', function () { setTab('hosts'); });
+
+    refreshData();
+    connectStream(true);
+
+    window.setInterval(function () {
+      if (document.hidden) return;
+      refreshData();
+    }, REFRESH_MS);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

@@ -466,10 +466,11 @@ func runTemplateApply(cmd *cobra.Command, args []string) error {
 	}
 	defer t.Cleanup()
 
-	if err := sandbox.StageTemplate(sandboxName, t); err != nil {
+	stagedTemplateDir, err := sandbox.StageTemplate(sandboxName, t)
+	if err != nil {
 		return err
 	}
-	if err := sandbox.ApplyStagedTemplate(sandboxName); err != nil {
+	if err := sandbox.ApplyStagedTemplate(sandboxName, stagedTemplateDir); err != nil {
 		return fmt.Errorf("failed to apply template: %w", err)
 	}
 

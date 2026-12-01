@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"strings"
 )
 
@@ -96,7 +98,14 @@ func parseSandboxList(output []byte) ([]Sandbox, error) {
 
 // List returns all sandboxes managed by the installed CLI.
 func List() ([]Sandbox, error) {
-	cmd := Command("ls", "--json")
+	return ListContext(context.Background())
+}
+
+// ListContext is List with a context, so long-running callers (such as the
+// network inspector) can bound a hung CLI invocation.
+func ListContext(ctx context.Context) ([]Sandbox, error) {
+	backend := DetectBackend()
+	cmd := exec.CommandContext(ctx, backend.Binary, backend.Args("ls", "--json")...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
