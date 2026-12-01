@@ -1,12 +1,17 @@
 package netmon
 
 import (
+	"context"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net/http"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +23,10 @@ var webAssets embed.FS
 // API serves the network inspection HTTP interface: JSON endpoints, a
 // Server-Sent Events stream and the embedded web UI.
 type API struct {
-	Store   *Store
-	Version string
+	Store *Store
+	// Captures records tcpdump sessions on the host and in sandboxes.
+	Captures *CaptureManager
+	Version  string
 	// Token, when set, requires an Authorization: Bearer header or a token
 	// query parameter on every request.
 	Token string
@@ -33,10 +40,11 @@ type API struct {
 // NewAPI returns an API for store.
 func NewAPI(store *Store, version string) *API {
 	return &API{
-		Store:   store,
-		Version: version,
-		started: time.Now(),
-		now:     time.Now,
+		Store:    store,
+		Captures: NewCaptureManager(),
+		Version:  version,
+		started:  time.Now(),
+		now:      time.Now,
 	}
 }
 
@@ -49,6 +57,13 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/hosts", a.handleHosts)
 	mux.HandleFunc("GET /api/events", a.handleEvents)
 	mux.HandleFunc("GET /api/stream", a.handleStream)
+	mux.HandleFunc("GET /api/captures", a.handleCaptures)
+	mux.HandleFunc("POST /api/captures/start", a.handleCaptureStart)
+	mux.HandleFunc("POST /api/captures/stop", a.handleCaptureStop)
+	mux.HandleFunc("GET /api/captures/{id}", a.handleCaptureGet)
+	mux.HandleFunc("GET /api/captures/{id}/pcap", a.handleCapturePcap)
+	mux.HandleFunc("GET /api/captures/{id}/packets", a.handleCapturePackets)
+	mux.HandleFunc("DELETE /api/captures/{id}", a.handleCaptureDelete)
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown API endpoint")
 	})
@@ -254,6 +269,266 @@ func (a *API) handleStream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, ": heartbeat\n\n")
 			flusher.Flush()
 		}
+	}
+}
+
+// ---- packet captures --------------------------------------------------
+
+type capturesResponse struct {
+	GeneratedAt time.Time `json:"generated_at"`
+	Captures    []Capture `json:"captures"`
+	Errors      []string  `json:"errors,omitempty"`
+}
+
+type captureStartRequest struct {
+	Sandboxes []string `json:"sandboxes"`
+	Filter    string   `json:"filter"`
+	Interface string   `json:"interface"`
+	Snaplen   int      `json:"snaplen"`
+}
+
+type captureStopRequest struct {
+	IDs       []string `json:"ids"`
+	Sandboxes []string `json:"sandboxes"`
+	All       bool     `json:"all"`
+}
+
+func (a *API) captureManager() *CaptureManager {
+	if a.Captures == nil {
+		a.Captures = NewCaptureManager()
+	}
+	return a.Captures
+}
+
+func (a *API) handleCaptures(w http.ResponseWriter, r *http.Request) {
+	captures, err := a.captureManager().List()
+	if err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	q := r.URL.Query()
+	sandboxes := valueSet(queryValues(q, "sandbox"))
+	statuses := valueSet(queryValues(q, "status"))
+	out := make([]Capture, 0, len(captures))
+	for _, capture := range captures {
+		if len(sandboxes) > 0 && !sandboxes[capture.Sandbox] {
+			continue
+		}
+		if len(statuses) > 0 && !statuses[string(capture.Status)] {
+			continue
+		}
+		out = append(out, capture)
+	}
+	if limit := queryInt(r, "limit", 0); limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	writeJSON(w, http.StatusOK, capturesResponse{GeneratedAt: a.now(), Captures: out})
+}
+
+func (a *API) handleCaptureGet(w http.ResponseWriter, r *http.Request) {
+	capture, err := a.captureManager().Get(r.PathValue("id"))
+	if err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, capture)
+}
+
+func (a *API) handleCaptureStart(w http.ResponseWriter, r *http.Request) {
+	var req captureStartRequest
+	if err := readJSONRequest(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	names := dedupeStrings(req.Sandboxes)
+	if len(names) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "select at least one sandbox")
+		return
+	}
+
+	iface := strings.TrimSpace(req.Interface)
+	if iface == "" {
+		iface = "any"
+	}
+	filter := strings.TrimSpace(req.Filter)
+	if err := validateCaptureFilter(filter); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateCaptureInterface(iface); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Snaplen < 0 || req.Snaplen > 262144 {
+		writeJSONError(w, http.StatusBadRequest, "snaplen must be between 0 and 262144")
+		return
+	}
+
+	options := CaptureOptions{Filter: filter, Interface: iface, Snaplen: req.Snaplen}
+	captures := make([]Capture, 0, len(names))
+	var errs []string
+	for _, name := range names {
+		capture, err := a.captureManager().Start(r.Context(), name, options)
+		if capture != nil {
+			captures = append(captures, *capture)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+		}
+	}
+
+	status := http.StatusOK
+	if len(captures) == 0 {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, capturesResponse{GeneratedAt: a.now(), Captures: captures, Errors: errs})
+}
+
+func (a *API) handleCaptureStop(w http.ResponseWriter, r *http.Request) {
+	var req captureStopRequest
+	if err := readJSONRequest(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	all, err := a.captureManager().List()
+	if err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	wanted := make(map[string]bool)
+	for _, capture := range all {
+		match := req.All
+		for _, name := range req.Sandboxes {
+			if strings.TrimSpace(name) == capture.Sandbox {
+				match = true
+			}
+		}
+		if match {
+			wanted[capture.ID] = true
+		}
+	}
+	for _, id := range req.IDs {
+		if id = strings.TrimSpace(id); id != "" {
+			wanted[id] = true
+		}
+	}
+	if len(wanted) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "no captures matched")
+		return
+	}
+
+	ids := make([]string, 0, len(wanted))
+	for id := range wanted {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	captures := make([]Capture, 0, len(ids))
+	var errs []string
+	for _, id := range ids {
+		capture, err := a.captureManager().Stop(r.Context(), id)
+		if capture != nil {
+			captures = append(captures, *capture)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", id, err))
+		}
+	}
+
+	status := http.StatusOK
+	if len(captures) == 0 {
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, capturesResponse{GeneratedAt: a.now(), Captures: captures, Errors: errs})
+}
+
+func (a *API) handleCapturePcap(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	path, err := a.captureManager().PcapPath(id)
+	if err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "capture file is not available")
+		return
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to stat capture file")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
+		"filename": id + ".pcap",
+	}))
+	http.ServeContent(w, r, id+".pcap", stat.ModTime(), file)
+}
+
+func (a *API) handleCapturePackets(w http.ResponseWriter, r *http.Request) {
+	limit := queryInt(r, "limit", 500)
+	packets, err := a.captureManager().Packets(r.PathValue("id"), limit)
+	if err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, packets)
+}
+
+func (a *API) handleCaptureDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := a.captureManager().Delete(r.Context(), id); err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+// readJSONRequest decodes a small JSON request body. Requiring
+// application/json also prevents a cross-site form from triggering capture
+// start/stop against a tokenless loopback server without a CORS preflight.
+func readJSONRequest(w http.ResponseWriter, r *http.Request, dst any) error {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return errors.New("Content-Type must be application/json")
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		return fmt.Errorf("invalid JSON body: %w", err)
+	}
+	return nil
+}
+
+func dedupeStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out
+}
+
+func writeCaptureError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrCaptureNotFound), errors.Is(err, ErrCaptureNoPcap):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, ErrCaptureRunning):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		writeJSONError(w, http.StatusGatewayTimeout, err.Error())
+	default:
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	}
 }
 

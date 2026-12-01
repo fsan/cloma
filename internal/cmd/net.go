@@ -71,11 +71,15 @@ The inspection layer combines two sources:
     each sandbox contacted, whether they were allowed or blocked, the matching
     rule and the request count.
 
+Packet capture (cloma net capture) records full packets with tcpdump into
+Wireshark-ready pcap files, one per sandbox.
+
 Subcommands:
-  serve   Start the HTTP API and web UI.
-  watch   Stream flow and policy events to the console.
-  flows   Print a one-shot table of active connections.
-  hosts   Print a one-shot table of proxy policy decisions.`,
+  serve    Start the HTTP API and web UI.
+  watch    Stream flow and policy events to the console.
+  flows    Print a one-shot table of active connections.
+  hosts    Print a one-shot table of proxy policy decisions.
+  capture  Start/stop packet captures, list them, decode packets, download pcaps.`,
 }
 
 var netServeCmd = &cobra.Command{
@@ -91,6 +95,7 @@ var netServeCmd = &cobra.Command{
   GET /api/hosts       proxy policy decisions per host
   GET /api/events      recent events
   GET /api/stream      live Server-Sent Events stream
+  GET/POST/DELETE /api/captures  packet captures (start, stop, pcap, packets)
   GET /                embedded web UI
 
 The server binds to loopback by default. Binding to another interface

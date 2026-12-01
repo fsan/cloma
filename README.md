@@ -100,6 +100,9 @@ cloma doctor
 cloma net serve        # web UI + HTTP API at http://127.0.0.1:8787
 cloma net watch        # streaming console log
 
+# Record full packets for Wireshark
+cloma net capture start cloma-demo
+
 # Update to the latest release
 cloma update
 ```
@@ -464,7 +467,16 @@ network — the token travels in clear text otherwise.
 | `GET /api/hosts` | Proxy decisions per host (allowed and blocked) |
 | `GET /api/events` | Retained events (`since`, `limit`) |
 | `GET /api/stream` | Server-Sent Events stream of new events |
-| `GET /` | Embedded web UI (live log, connections and hosts tables) |
+| `GET /api/captures` | List packet captures (`sandbox`, `status`, `limit`) |
+| `POST /api/captures/start` | Start captures (`{"sandboxes": [...], "filter": "...", "interface": "any"}`) |
+| `POST /api/captures/stop` | Stop captures (`{"ids": [...]}`, `{"sandboxes": [...]}`, or `{"all": true}`) |
+| `GET /api/captures/{id}` | One capture's metadata |
+| `GET /api/captures/{id}/pcap` | Download the pcap (Wireshark-ready) |
+| `GET /api/captures/{id}/packets` | Decoded packet summaries (`limit`) |
+| `DELETE /api/captures/{id}` | Stop (if needed) and delete a capture |
+| `GET /` | Embedded web UI (live log, connections, hosts and captures) |
+
+Capture mutation endpoints require `Content-Type: application/json`.
 
 `/api/flows`, `/api/hosts`, `/api/events` and `/api/stream` accept `sandbox=`
 and `q=` filters. The flow endpoints also accept `direction=` (`inbound`,
@@ -497,10 +509,55 @@ cloma net hosts --verdict blocked
 cloma net hosts --json
 ```
 
+#### Packet captures (Wireshark-ready)
+
+`cloma net capture` records full packets with `tcpdump`, one pcap per sandbox.
+Captures run detached inside the sandbox, so they keep recording after the
+command that started them exits. Stopping a capture downloads its pcap to the
+host and records the packet count.
+
+```bash
+# Start in one or more running sandboxes
+cloma net capture start cloma-demo
+cloma net capture start cloma-a cloma-b --filter 'tcp port 443'
+cloma net capture start --all --filter 'udp port 53'
+
+# List, stop, and inspect
+cloma net capture list
+cloma net capture stop cap-1700000000-aa11bb22
+cloma net capture stop --all
+cloma net capture packets cap-1700000000-aa11bb22 --limit 200
+
+# Open in Wireshark
+cloma net capture download cap-1700000000-aa11bb22 -o demo.pcap
+wireshark demo.pcap
+
+# Remove the capture and its pcap
+cloma net capture rm cap-1700000000-aa11bb22
+```
+
+Options:
+
+- `--filter` / `-f` is a standard BPF expression.
+- `--interface` / `-i` defaults to `any` (all VM interfaces, including
+  loopback); use `eth0` for Ethernet framing instead of Linux cooked capture.
+- `--snaplen` limits bytes captured per packet (default: full packets).
+
+The web UI adds a **Captures** tab with sandbox checkboxes, a filter field,
+Start/Stop buttons, pcap download, a decoded packet list, and Delete. Starting
+from the UI with several sandboxes selected creates one capture per sandbox.
+
+Captures are stored under `~/.cloma/net/captures` (override with
+`CLOMA_NET_CAPTURE_DIR`, or set `CLOMA_STATE_DIR` for the whole state tree) as
+mode-0600 pcap and metadata files. New sandboxes get `tcpdump` during
+provisioning; existing sandboxes install it on demand at capture start (the
+sandbox needs apt/network access for that).
+
 #### What it can and cannot see
 
-- It reports **flow metadata, not payloads**: addresses, ports, processes,
-  states, byte totals and policy verdicts. There is no TLS interception.
+- The flow/log views report **flow metadata, not payloads**: addresses, ports,
+  processes, states, byte totals and policy verdicts. There is no TLS
+  interception. Full packets are available only through `cloma net capture`.
 - Hostnames for proxied HTTP(S) traffic come from `sbx policy log`. Other
   egress (for example non-HTTP TCP or UDP shown as proxy type `network`) may
   appear as IP addresses.
@@ -515,6 +572,12 @@ cloma net hosts --json
 - The event history is kept in memory (10,000 events) and resets when the
   server restarts. Use `--json`, `/api/events`, or the SSE stream to retain it
   externally.
+- Packet captures are full pcap files (unlike the flow metadata above) and can
+  be opened in Wireshark. A capture must be running before you can stop it,
+  and must be stopped before its pcap or packet list is available. Captures
+  run detached in the sandbox, so they survive a CLI/server restart; stop them
+  explicitly (or delete them) to end recording. pcap files stay on the host
+  until deleted.
 
 ### Agent-specific configuration
 
@@ -1078,6 +1141,7 @@ each agent's section:
 | `CLOMA_BASE_IMAGE` | Warm base-image tag (default: `cloma-sandbox-template:warm`; `CLOMA_TEMPLATE_TAG` is a deprecated alias) |
 | `CLOMA_STATE_DIR` | State directory (default: `~/.cloma`) |
 | `CLOMA_WORKSPACES_DIR` | Workspaces directory (default: `~/.cloma/workspaces`) |
+| `CLOMA_NET_CAPTURE_DIR` | Packet capture directory (default: `<state dir>/net/captures`) |
 
 ### Example Usage
 
@@ -1102,6 +1166,8 @@ All state is stored in `~/.cloma/`:
 ```
 ~/.cloma/
 ├── config.yaml           # Configuration (optional)
+├── net/
+│   └── captures/         # Packet captures (pcap + metadata)
 ├── sandboxes/           # Per-sandbox metadata (workspace, agent, policy, template)
 ├── templates/           # User template layers, one directory per template
 │   └── my-claude/

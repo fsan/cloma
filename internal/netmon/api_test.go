@@ -2,6 +2,7 @@ package netmon
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -165,6 +166,221 @@ func TestAPIAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("with query token = %d, want 200", resp.StatusCode)
+	}
+}
+
+func testPostJSON(t *testing.T, url string, body any) *http.Response {
+	t.Helper()
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal body: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	return resp
+}
+
+func TestAPICaptures(t *testing.T) {
+	manager, _, _ := newTestCaptureManager(t, "running")
+	api := NewAPI(seededStore(), "test")
+	api.Captures = manager
+	server := httptest.NewServer(api.Handler())
+	defer server.Close()
+
+	// Start one capture.
+	resp := testPostJSON(t, server.URL+"/api/captures/start", captureStartRequest{
+		Sandboxes: []string{"cloma-demo"},
+		Filter:    "tcp port 443",
+	})
+	var started capturesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&started); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(started.Captures) != 1 {
+		t.Fatalf("start = %s, %+v", resp.Status, started)
+	}
+	capture := started.Captures[0]
+	if capture.Status != CaptureRunning || capture.Filter != "tcp port 443" {
+		t.Fatalf("capture = %+v", capture)
+	}
+
+	// List/get.
+	var list capturesResponse
+	resp, err := http.Get(server.URL + "/api/captures")
+	if err != nil {
+		t.Fatalf("GET captures: %v", err)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	resp.Body.Close()
+	if len(list.Captures) != 1 {
+		t.Fatalf("list = %+v", list)
+	}
+
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID)
+	if err != nil {
+		t.Fatalf("GET capture: %v", err)
+	}
+	var single Capture
+	if err := json.NewDecoder(resp.Body).Decode(&single); err != nil {
+		t.Fatalf("decode capture: %v", err)
+	}
+	resp.Body.Close()
+	if single.ID != capture.ID || single.Status != CaptureRunning {
+		t.Fatalf("single = %+v", single)
+	}
+
+	// A running capture refuses pcap and packet reads.
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/pcap")
+	if err != nil {
+		t.Fatalf("GET pcap: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("running pcap = %d, want 409", resp.StatusCode)
+	}
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/packets")
+	if err != nil {
+		t.Fatalf("GET packets: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("running packets = %d, want 409", resp.StatusCode)
+	}
+
+	// Stop it.
+	resp = testPostJSON(t, server.URL+"/api/captures/stop", captureStopRequest{IDs: []string{capture.ID}})
+	var stopped capturesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&stopped); err != nil {
+		t.Fatalf("decode stop: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(stopped.Captures) != 1 || stopped.Captures[0].Status != CaptureCompleted {
+		t.Fatalf("stop = %s, %+v", resp.Status, stopped)
+	}
+	if stopped.Captures[0].Packets != 1 {
+		t.Errorf("packets = %d, want 1", stopped.Captures[0].Packets)
+	}
+
+	// Download the pcap.
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/pcap")
+	if err != nil {
+		t.Fatalf("GET pcap: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pcap = %s: %s", resp.Status, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/vnd.tcpdump.pcap" {
+		t.Errorf("content type = %q", got)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Disposition"), capture.ID+".pcap") {
+		t.Errorf("content disposition = %q", resp.Header.Get("Content-Disposition"))
+	}
+	if len(body) < 4 || body[0] != 0xd4 || body[1] != 0xc3 || body[2] != 0xb2 || body[3] != 0xa1 {
+		t.Errorf("pcap body does not start with the magic: % x", body[:minInt(4, len(body))])
+	}
+
+	// Packet list.
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/packets?limit=10")
+	if err != nil {
+		t.Fatalf("GET packets: %v", err)
+	}
+	var packets CapturePackets
+	if err := json.NewDecoder(resp.Body).Decode(&packets); err != nil {
+		t.Fatalf("decode packets: %v", err)
+	}
+	resp.Body.Close()
+	if len(packets.Packets) != 1 || packets.Total != 1 || packets.Packets[0].Protocol != "TCP" {
+		t.Fatalf("packets = %+v", packets)
+	}
+
+	// Delete.
+	req, _ := http.NewRequest(http.MethodDelete, server.URL+"/api/captures/"+capture.ID, nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete = %d", resp.StatusCode)
+	}
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID)
+	if err != nil {
+		t.Fatalf("GET deleted: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("get deleted = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestAPICaptureValidation(t *testing.T) {
+	manager, calls, _ := newTestCaptureManager(t, "running")
+	api := NewAPI(seededStore(), "test")
+	api.Captures = manager
+	server := httptest.NewServer(api.Handler())
+	defer server.Close()
+
+	// Missing sandboxes.
+	resp := testPostJSON(t, server.URL+"/api/captures/start", captureStartRequest{})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("empty start = %d, want 400", resp.StatusCode)
+	}
+
+	// Unknown sandbox: no capture is started, and the error is reported.
+	resp = testPostJSON(t, server.URL+"/api/captures/start", captureStartRequest{Sandboxes: []string{"missing"}})
+	var result capturesResponse
+	_ = json.NewDecoder(resp.Body).Decode(&result)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || len(result.Errors) == 0 {
+		t.Errorf("missing start = %d, %+v", resp.StatusCode, result)
+	}
+
+	// Invalid filter is rejected before any exec.
+	resp = testPostJSON(t, server.URL+"/api/captures/start", captureStartRequest{
+		Sandboxes: []string{"cloma-demo"},
+		Filter:    "tcp\nport 1",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad filter = %d, want 400", resp.StatusCode)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("exec called for validation failure: %+v", *calls)
+	}
+
+	// Wrong content type is rejected.
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/captures/start", strings.NewReader(`{"sandboxes":["cloma-demo"]}`))
+	req.Header.Set("Content-Type", "text/plain")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("text/plain start = %d, want 400", resp.StatusCode)
+	}
+
+	// Unknown JSON fields are rejected.
+	resp = testPostJSON(t, server.URL+"/api/captures/start", map[string]any{
+		"sandboxes": []string{"cloma-demo"},
+		"bogus":     true,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("unknown field = %d, want 400", resp.StatusCode)
 	}
 }
 

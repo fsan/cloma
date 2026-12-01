@@ -110,6 +110,9 @@
             <button id="tab-hosts" class="tab" type="button" role="tab" aria-selected="false" aria-controls="hosts-view">
               Hosts <span id="hosts-count" class="tab-count">0</span>
             </button>
+            <button id="tab-captures" class="tab" type="button" role="tab" aria-selected="false" aria-controls="captures-view">
+              Captures <span id="captures-count" class="tab-count">0</span>
+            </button>
           </div>
 
           <div id="flows-view" class="table-wrap" role="tabpanel" aria-labelledby="tab-flows">
@@ -150,6 +153,69 @@
               <tbody id="hosts-body"></tbody>
             </table>
             <div id="hosts-empty" class="empty hidden">No host decisions recorded yet.</div>
+          </div>
+
+          <div id="captures-view" class="capture-view hidden" role="tabpanel" aria-labelledby="tab-captures">
+            <div class="capture-controls">
+              <div class="capture-field capture-field-grow">
+                <span class="capture-label">Sandboxes</span>
+                <div id="capture-sandboxes" class="capture-sandbox-list"></div>
+              </div>
+              <label class="capture-field">
+                <span class="capture-label">BPF filter</span>
+                <input id="capture-filter" placeholder="tcp port 443" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="capture-field capture-field-small">
+                <span class="capture-label">Interface</span>
+                <input id="capture-interface" value="any" autocomplete="off" spellcheck="false">
+              </label>
+              <button id="capture-start" class="btn btn-accent" type="button">Start capture</button>
+            </div>
+            <div id="capture-status" class="capture-message hidden" role="status"></div>
+
+            <div class="table-wrap capture-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">ID</th>
+                    <th scope="col">Sandbox</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Started</th>
+                    <th scope="col">Duration</th>
+                    <th scope="col" class="num">Size</th>
+                    <th scope="col" class="num">Packets</th>
+                    <th scope="col">Filter</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="captures-body"></tbody>
+              </table>
+              <div id="captures-empty" class="empty hidden">No packet captures yet. Select sandboxes and start one above.</div>
+            </div>
+
+            <div id="capture-packets-panel" class="capture-packets hidden">
+              <div class="capture-packets-head">
+                <h3 id="capture-packets-title">Packets</h3>
+                <button id="capture-packets-close" class="btn btn-ghost" type="button">Close</button>
+              </div>
+              <div class="table-wrap capture-table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col" class="num">#</th>
+                      <th scope="col">Time</th>
+                      <th scope="col">Source</th>
+                      <th scope="col">Destination</th>
+                      <th scope="col">Proto</th>
+                      <th scope="col" class="num">Length</th>
+                      <th scope="col">Info</th>
+                    </tr>
+                  </thead>
+                  <tbody id="capture-packets-body"></tbody>
+                </table>
+                <div id="capture-packets-empty" class="empty hidden">No packets in this capture.</div>
+              </div>
+            </div>
           </div>
         </section>
       </section>

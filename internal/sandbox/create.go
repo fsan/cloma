@@ -230,6 +230,19 @@ if ! command -v curl >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
 	rm -rf /var/lib/apt/lists/*
 fi
 
+# tcpdump powers the cloma net capture command. Install it with the base tools
+# so a later capture start does not need network access. This is best-effort:
+# a restricted apt mirror must not make sandbox creation fail, and the capture
+# script retries the install on demand.
+if ! command -v tcpdump >/dev/null 2>&1; then
+	if apt_get update && apt_get install -y --no-install-recommends tcpdump; then
+		:
+	else
+		echo "warning: could not install tcpdump; cloma net capture will retry on demand" >&2
+	fi
+	rm -rf /var/lib/apt/lists/* || true
+fi
+
 # Install the requested agent CLI if not present.
 # CLOMA_AGENT selects which agent to install: "claude" (default), "grok",
 # "kimi", "openclaw", "junie", "pi" or "dsh".

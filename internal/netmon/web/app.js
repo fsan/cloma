@@ -21,6 +21,12 @@
     sandboxes: [],
     flows: [],
     hosts: [],
+    captures: [],
+    captureSelection: new Set(),
+    captureBusy: new Set(),
+    captureSandboxSignature: '',
+    selectedCaptureID: '',
+    capturePackets: null,
     lastSeq: 0,
     eventCount: 0,
     policyEnabled: true,
@@ -137,10 +143,12 @@
     return url.toString();
   }
 
-  function authFetch(path, params) {
-    var headers = {};
+  function authFetch(path, params, init) {
+    var headers = Object.assign({}, (init && init.headers) || {});
     if (token) headers.Authorization = 'Bearer ' + token;
-    return fetch(withParams(path, params), { headers: headers, cache: 'no-store' });
+    var options = Object.assign({ cache: 'no-store' }, init || {});
+    options.headers = headers;
+    return fetch(withParams(path, params), options);
   }
 
   function filterParams() {
@@ -164,6 +172,29 @@
     });
   }
 
+  function postJSON(path, body) {
+    return authFetch(path, {}, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(function (response) {
+      if (response.status === 401) {
+        var err = new Error('unauthorized');
+        err.status = 401;
+        throw err;
+      }
+      return response.json().catch(function () { return {}; }).then(function (data) {
+        if (!response.ok) {
+          var failure = new Error((data && data.error) || ('HTTP ' + response.status));
+          failure.status = response.status;
+          failure.data = data;
+          throw failure;
+        }
+        return data;
+      });
+    });
+  }
+
   // ---- Data refresh -----------------------------------------------------
 
   var refreshing = false;
@@ -176,10 +207,12 @@
       getJSON('/api/flows', params),
       getJSON('/api/hosts', params),
       getJSON('/api/sandboxes', {}),
+      getJSON('/api/captures', {}),
     ]).then(function (results) {
       state.flows = results[0].flows || [];
       state.hosts = results[1].hosts || [];
       state.sandboxes = results[2].sandboxes || [];
+      state.captures = results[3].captures || [];
       renderAll();
     }).catch(function (err) {
       if (err && err.status === 401) {
@@ -385,11 +418,288 @@
     els.hostsCount.textContent = String(state.hosts.length);
   }
 
+  // ---- Rendering: packet captures --------------------------------------
+
+  function captureStatusChip(status) {
+    var labels = { starting: 'STARTING', running: 'RUNNING', stopping: 'STOPPING', completed: 'DONE', error: 'ERROR' };
+    var classes = { starting: 'chip-warning', running: 'chip-allowed', stopping: 'chip-warning', completed: 'chip-host', error: 'chip-blocked' };
+    return chip(labels[status] || String(status || 'unknown').toUpperCase(), classes[status] || 'chip-host');
+  }
+
+  function captureDuration(capture) {
+    var start = new Date(capture.started_at);
+    if (isNaN(start.getTime())) return '—';
+    var end = capture.stopped_at ? new Date(capture.stopped_at) : new Date();
+    var seconds = Math.max(0, Math.round((end.getTime() - start.getTime()) / 1000));
+    if (seconds < 60) return seconds + 's';
+    var minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + 'm' + ('0' + (seconds % 60)).slice(-2) + 's';
+    return Math.floor(minutes / 60) + 'h' + ('0' + (minutes % 60)).slice(-2) + 'm';
+  }
+
+  function fmtPacketTime(value) {
+    var date = value ? new Date(value) : null;
+    if (!date || isNaN(date.getTime())) return '—';
+    return date.toLocaleTimeString([], { hour12: false }) + '.' + ('00' + date.getMilliseconds()).slice(-3);
+  }
+
+  function packetEndpoint(host, port) {
+    if (!host) host = '*';
+    if (!port) return host;
+    if (host.indexOf(':') !== -1 && host.charAt(0) !== '[') host = '[' + host + ']';
+    return host + ':' + port;
+  }
+
+  function captureSandboxSignature() {
+    return state.sandboxes.map(function (sb) { return sb.name + ':' + sb.status; }).join('|');
+  }
+
+  function renderCaptureSandboxes() {
+    var signature = captureSandboxSignature();
+    if (signature === state.captureSandboxSignature) return;
+    state.captureSandboxSignature = signature;
+
+    var known = {};
+    state.sandboxes.forEach(function (sb) {
+      known[sb.name] = true;
+      if (sb.status !== 'running') state.captureSelection.delete(sb.name);
+    });
+    state.captureSelection.forEach(function (name) {
+      if (!known[name]) state.captureSelection.delete(name);
+    });
+
+    clear(els.captureSandboxes);
+    if (state.sandboxes.length === 0) {
+      els.captureSandboxes.appendChild(el('span', 'muted', 'No sandboxes observed'));
+      return;
+    }
+    state.sandboxes.forEach(function (sb) {
+      var running = sb.status === 'running';
+      var label = el('label', 'capture-sandbox-check' + (running ? '' : ' is-stopped'));
+      var input = document.createElement('input');
+      input.type = 'checkbox';
+      input.disabled = !running;
+      input.checked = state.captureSelection.has(sb.name);
+      input.addEventListener('change', function () {
+        if (input.checked) state.captureSelection.add(sb.name);
+        else state.captureSelection.delete(sb.name);
+      });
+      label.appendChild(input);
+      label.appendChild(el('span', null, sb.name));
+      if (!running) label.appendChild(el('span', 'capture-sandbox-status', sb.status || 'stopped'));
+      els.captureSandboxes.appendChild(label);
+    });
+  }
+
+  function renderCaptures() {
+    renderCaptureSandboxes();
+    var body = els.capturesBody;
+    clear(body);
+    var captures = state.captures || [];
+
+    captures.forEach(function (capture) {
+      var row = document.createElement('tr');
+      row.appendChild(el('td', 'capture-id', capture.id));
+      row.appendChild(el('td', 'sandbox-cell', capture.sandbox || '—'));
+
+      var statusCell = document.createElement('td');
+      statusCell.appendChild(captureStatusChip(capture.status));
+      row.appendChild(statusCell);
+
+      row.appendChild(el('td', 'dim', capture.started_at ? new Date(capture.started_at).toLocaleString() : '—'));
+      row.appendChild(el('td', 'dim', captureDuration(capture)));
+      row.appendChild(el('td', 'num', capture.size ? fmtBytes(capture.size) : (capture.status === 'running' ? '—' : '0B')));
+      row.appendChild(el('td', 'num', capture.status === 'completed' || capture.packets > 0 ? String(capture.packets || 0) : '—'));
+
+      var filter = el('td', 'wrap dim', capture.filter || '—');
+      filter.title = ['iface ' + (capture.interface || 'any'), 'snaplen ' + (capture.snaplen || 0), capture.error || '']
+        .filter(Boolean).join(' · ');
+      row.appendChild(filter);
+
+      var actions = el('td');
+      var box = el('div', 'capture-actions');
+      if (capture.status === 'running' || capture.status === 'starting' || capture.status === 'stopping') {
+        var busy = state.captureBusy.has(capture.id);
+        var stopButton = el('button', 'btn btn-xs', busy ? 'Stopping…' : 'Stop');
+        stopButton.type = 'button';
+        stopButton.disabled = capture.status !== 'running' || busy;
+        stopButton.addEventListener('click', function () { stopCapture(capture.id, stopButton); });
+        box.appendChild(stopButton);
+      }
+      if (capture.size > 0 && capture.status !== 'running') {
+        var download = document.createElement('a');
+        download.className = 'btn btn-xs';
+        download.textContent = 'Download';
+        download.href = withParams('/api/captures/' + encodeURIComponent(capture.id) + '/pcap',
+          token ? { token: token } : {});
+        download.setAttribute('download', capture.id + '.pcap');
+        box.appendChild(download);
+
+        var packetsButton = el('button', 'btn btn-xs', 'Packets');
+        packetsButton.type = 'button';
+        packetsButton.addEventListener('click', function () { showCapturePackets(capture.id); });
+        box.appendChild(packetsButton);
+      }
+      if (capture.status !== 'running' && capture.status !== 'starting' && capture.status !== 'stopping') {
+        var deleteButton = el('button', 'btn btn-xs', 'Delete');
+        deleteButton.type = 'button';
+        deleteButton.addEventListener('click', function () { deleteCapture(capture.id); });
+        box.appendChild(deleteButton);
+      }
+      actions.appendChild(box);
+      row.appendChild(actions);
+      if (capture.error) row.title = capture.error;
+      body.appendChild(row);
+    });
+
+    els.capturesEmpty.classList.toggle('hidden', captures.length > 0);
+    els.capturesCount.textContent = String(captures.length);
+
+    if (state.selectedCaptureID && !captures.some(function (c) { return c.id === state.selectedCaptureID; })) {
+      hidePackets();
+    }
+  }
+
+  function renderPackets() {
+    var data = state.capturePackets;
+    if (!data) return;
+    var body = els.capturePacketsBody;
+    clear(body);
+    els.capturePacketsTitle.textContent = 'Packets — ' + data.capture.id + ' (' + data.capture.sandbox + ') — showing ' +
+      data.packets.length + ' of ' + (data.total || data.packets.length);
+
+    data.packets.forEach(function (packet) {
+      var row = document.createElement('tr');
+      row.appendChild(el('td', 'num', String(packet.index)));
+      row.appendChild(el('td', 'dim', fmtPacketTime(packet.time)));
+      row.appendChild(el('td', null, packetEndpoint(packet.src, packet.src_port)));
+      row.appendChild(el('td', null, packetEndpoint(packet.dst, packet.dst_port)));
+      row.appendChild(el('td', null, packet.protocol || '—'));
+      row.appendChild(el('td', 'num', String(packet.length || 0)));
+      row.appendChild(el('td', 'wrap dim', packet.info || ''));
+      body.appendChild(row);
+    });
+
+    els.capturePacketsEmpty.classList.toggle('hidden', data.packets.length > 0);
+    els.capturePacketsPanel.classList.remove('hidden');
+  }
+
+  function hidePackets() {
+    state.selectedCaptureID = '';
+    state.capturePackets = null;
+    if (els.capturePacketsPanel) els.capturePacketsPanel.classList.add('hidden');
+  }
+
+  function showCaptureMessage(message, kind) {
+    if (!els.captureStatus) return;
+    if (!message) {
+      els.captureStatus.textContent = '';
+      els.captureStatus.classList.add('hidden');
+      els.captureStatus.classList.remove('is-error', 'is-warning');
+      return;
+    }
+    els.captureStatus.textContent = message;
+    els.captureStatus.classList.remove('hidden', 'is-error', 'is-warning');
+    if (kind === 'error') els.captureStatus.classList.add('is-error');
+    if (kind === 'warning') els.captureStatus.classList.add('is-warning');
+  }
+
+  function captureErrorMessage(err) {
+    if (err && err.data) {
+      if (Array.isArray(err.data.errors) && err.data.errors.length) return err.data.errors.join('; ');
+      if (err.data.error) return err.data.error;
+    }
+    return err && err.message ? err.message : 'capture request failed';
+  }
+
+  function setCaptureBusy(button, busy, busyLabel) {
+    if (!button) return;
+    if (!button.dataset.label) button.dataset.label = button.textContent;
+    button.disabled = busy;
+    button.textContent = busy ? busyLabel : button.dataset.label;
+  }
+
+  function startCaptures() {
+    var names = Array.from(state.captureSelection);
+    if (names.length === 0) {
+      showCaptureMessage('Select at least one running sandbox.', 'error');
+      return;
+    }
+    setCaptureBusy(els.captureStart, true, 'Starting…');
+    showCaptureMessage('Starting capture… tcpdump is installed on first use.', '');
+    postJSON('/api/captures/start', {
+      sandboxes: names,
+      filter: els.captureFilter.value.trim(),
+      interface: els.captureInterface.value.trim() || 'any',
+    }).then(function (data) {
+      var errors = (data && data.errors) || [];
+      if (errors.length) showCaptureMessage(errors.join('; '), 'error');
+      else showCaptureMessage('Capture started.', '');
+      setTab('captures');
+      return refreshData();
+    }).catch(function (err) {
+      showCaptureMessage(captureErrorMessage(err), 'error');
+      refreshData();
+    }).then(function () {
+      setCaptureBusy(els.captureStart, false, 'Start capture');
+    });
+  }
+
+  function stopCapture(id, button) {
+    state.captureBusy.add(id);
+    setCaptureBusy(button, true, 'Stopping…');
+    showCaptureMessage('Stopping capture and downloading pcap…', '');
+    postJSON('/api/captures/stop', { ids: [id] }).then(function (data) {
+      var errors = (data && data.errors) || [];
+      var capture = (data && data.captures && data.captures[0]) || null;
+      if (errors.length) showCaptureMessage(errors.join('; '), 'error');
+      else if (capture && capture.error) showCaptureMessage(capture.error, 'warning');
+      else showCaptureMessage('Capture stopped. Download the pcap or view its packets.', '');
+      return refreshData();
+    }).catch(function (err) {
+      showCaptureMessage(captureErrorMessage(err), 'error');
+      refreshData();
+    }).then(function () {
+      state.captureBusy.delete(id);
+      setCaptureBusy(button, false, 'Stop');
+      refreshData();
+    });
+  }
+
+  function showCapturePackets(id) {
+    showCaptureMessage('Loading packets…', '');
+    getJSON('/api/captures/' + encodeURIComponent(id) + '/packets', { limit: 500 }).then(function (data) {
+      state.selectedCaptureID = id;
+      state.capturePackets = data;
+      showCaptureMessage('', '');
+      renderPackets();
+    }).catch(function (err) {
+      showCaptureMessage(captureErrorMessage(err), 'error');
+    });
+  }
+
+  function deleteCapture(id) {
+    if (!window.confirm('Delete capture ' + id + ' and its pcap?')) return;
+    authFetch('/api/captures/' + encodeURIComponent(id), {}, { method: 'DELETE' }).then(function (response) {
+      if (!response.ok) {
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          throw new Error((data && data.error) || ('HTTP ' + response.status));
+        });
+      }
+      if (state.selectedCaptureID === id) hidePackets();
+      showCaptureMessage('Capture deleted.', '');
+      return refreshData();
+    }).catch(function (err) {
+      showCaptureMessage(captureErrorMessage(err), 'error');
+    });
+  }
+
   function renderAll() {
     renderSidebar();
     renderKPIs();
     renderFlows();
     renderHosts();
+    renderCaptures();
   }
 
   // ---- Rendering: live log ---------------------------------------------
@@ -620,10 +930,14 @@
   function setTab(tab) {
     state.tab = tab;
     var flows = tab === 'flows';
+    var hosts = tab === 'hosts';
+    var captures = tab === 'captures';
     els.tabFlows.setAttribute('aria-selected', flows ? 'true' : 'false');
-    els.tabHosts.setAttribute('aria-selected', flows ? 'false' : 'true');
+    els.tabHosts.setAttribute('aria-selected', hosts ? 'true' : 'false');
+    els.tabCaptures.setAttribute('aria-selected', captures ? 'true' : 'false');
     els.flowsView.classList.toggle('hidden', !flows);
-    els.hostsView.classList.toggle('hidden', flows);
+    els.hostsView.classList.toggle('hidden', !hosts);
+    els.capturesView.classList.toggle('hidden', !captures);
   }
 
   function togglePause() {
@@ -662,14 +976,29 @@
       eventCount: document.getElementById('event-count'),
       tabFlows: document.getElementById('tab-flows'),
       tabHosts: document.getElementById('tab-hosts'),
+      tabCaptures: document.getElementById('tab-captures'),
       flowsView: document.getElementById('flows-view'),
       hostsView: document.getElementById('hosts-view'),
+      capturesView: document.getElementById('captures-view'),
       flowsBody: document.getElementById('flows-body'),
       hostsBody: document.getElementById('hosts-body'),
+      capturesBody: document.getElementById('captures-body'),
       flowsEmpty: document.getElementById('flows-empty'),
       hostsEmpty: document.getElementById('hosts-empty'),
+      capturesEmpty: document.getElementById('captures-empty'),
       flowsCount: document.getElementById('flows-count'),
       hostsCount: document.getElementById('hosts-count'),
+      capturesCount: document.getElementById('captures-count'),
+      captureSandboxes: document.getElementById('capture-sandboxes'),
+      captureFilter: document.getElementById('capture-filter'),
+      captureInterface: document.getElementById('capture-interface'),
+      captureStart: document.getElementById('capture-start'),
+      captureStatus: document.getElementById('capture-status'),
+      capturePacketsPanel: document.getElementById('capture-packets-panel'),
+      capturePacketsTitle: document.getElementById('capture-packets-title'),
+      capturePacketsBody: document.getElementById('capture-packets-body'),
+      capturePacketsEmpty: document.getElementById('capture-packets-empty'),
+      capturePacketsClose: document.getElementById('capture-packets-close'),
       kpiConnections: document.getElementById('kpi-connections'),
       kpiConnectionsSub: document.getElementById('kpi-connections-sub'),
       kpiInbound: document.getElementById('kpi-inbound'),
@@ -715,6 +1044,9 @@
 
     els.tabFlows.addEventListener('click', function () { setTab('flows'); });
     els.tabHosts.addEventListener('click', function () { setTab('hosts'); });
+    els.tabCaptures.addEventListener('click', function () { setTab('captures'); });
+    els.captureStart.addEventListener('click', startCaptures);
+    els.capturePacketsClose.addEventListener('click', hidePackets);
 
     refreshData();
     connectStream(true);
