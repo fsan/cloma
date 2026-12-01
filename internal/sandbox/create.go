@@ -79,6 +79,14 @@ func (c *SandboxClient) Create(sandboxName, workspace string) error {
 
 	// Provision with start script
 	if err := c.provisionSandbox(sandboxName); err != nil {
+		// Provisioning is not resumable and a half-provisioned sandbox cannot
+		// launch the agent. Remove it so a later run does not reuse a broken
+		// sandbox and so it does not linger in `cloma list`.
+		if cleanErr := Clean(sandboxName); cleanErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not remove failed sandbox %s: %v\n", sandboxName, cleanErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "Removed partially provisioned sandbox %s; re-run to rebuild it.\n", sandboxName)
+		}
 		return fmt.Errorf("failed to provision sandbox: %w", err)
 	}
 
@@ -125,10 +133,99 @@ func (c *SandboxClient) provisionSandbox(sandboxName string) error {
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
+# The base image can still be running its own apt/dpkg process when
+# provisioning starts (seen as "Could not get lock /var/lib/apt/lists/lock").
+# Wait for the lock holders visible in /proc, then retry transient failures
+# instead of aborting the whole sandbox.
+apt_lock_held() {
+	local lock fd
+	for lock in /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock; do
+		[ -e "${lock}" ] || continue
+		for fd in /proc/[0-9]*/fd/*; do
+			if [ "$(readlink "${fd}" 2>/dev/null)" = "${lock}" ]; then
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+wait_apt_lock() {
+	local waited=0
+	while apt_lock_held; do
+		if [ "${waited}" -ge 300 ]; then
+			echo "apt lock still held after 300s; continuing anyway" >&2
+			return 0
+		fi
+		sleep 5
+		waited=$((waited + 5))
+	done
+}
+
+apt_get() {
+	local attempt
+	for attempt in 1 2 3 4 5 6; do
+		wait_apt_lock
+		if apt-get -o DPkg::Lock::Timeout=180 "$@"; then
+			return 0
+		fi
+		echo "apt-get $* failed (attempt ${attempt}/6); retrying in 5s..." >&2
+		sleep 5
+	done
+	return 1
+}
+
+# Install Node.js from the official tarball. NodeSource's setup script runs
+# its own apt-get update, which races the base image's boot-time apt process
+# and can leave the package lists empty ("Unable to locate package nodejs").
+# The tarball avoids apt entirely and is fast enough for provisioning.
+install_node_22() {
+	local version="${CLOMA_NODE22_VERSION:-22.19.0}"
+	local arch dir tarball tmp
+	case "$(uname -m)" in
+		aarch64|arm64) arch=arm64 ;;
+		x86_64|amd64) arch=x64 ;;
+		*) echo "unsupported architecture for Node.js: $(uname -m)" >&2; return 1 ;;
+	esac
+	dir="node-v${version}-linux-${arch}"
+	tarball="${dir}.tar.gz"
+	tmp="$(mktemp -d)"
+	echo "Installing Node.js ${version} (${arch}) from nodejs.org..." >&2
+	if ! curl -fsSL "https://nodejs.org/dist/v${version}/${tarball}" -o "${tmp}/${tarball}"; then
+		echo "failed to download Node.js ${version}" >&2
+		rm -rf "${tmp}"
+		return 1
+	fi
+	if ! tar -xzf "${tmp}/${tarball}" -C "${tmp}"; then
+		rm -rf "${tmp}"
+		return 1
+	fi
+	# /usr/local normally precedes /usr/bin on PATH, so this also shadows an
+	# older Node installed by the base image.
+	cp -a "${tmp}/${dir}/." /usr/local/
+	rm -rf "${tmp}"
+	hash -r
+	node --version
+}
+
+# ensure_node_min installs Node.js 22.19+ (the version Pi and dsh require)
+# when it is missing or too old.
+ensure_node_min() {
+	local want_major="$1" want_minor="$2" major minor
+	if command -v node >/dev/null 2>&1; then
+		major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+		minor="$(node -p 'process.versions.node.split(".")[1]' 2>/dev/null || echo 0)"
+		if [ "${major}" -gt "${want_major}" ] || { [ "${major}" -eq "${want_major}" ] && [ "${minor}" -ge "${want_minor}" ]; }; then
+			return 0
+		fi
+	fi
+	install_node_22
+}
+
 # Install dependencies if needed
 if ! command -v curl >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
-	apt-get update
-	apt-get install -y --no-install-recommends curl ca-certificates git
+	apt_get update
+	apt_get install -y --no-install-recommends curl ca-certificates git
 	rm -rf /var/lib/apt/lists/*
 fi
 
@@ -149,37 +246,23 @@ case "$CLOMA_AGENT" in
     # Kimi's start script runs a small python3 relay to bridge Node fetch to
     # Ollama through cloma's non-tunneling proxy. Ensure python3 is present.
     if ! command -v python3 >/dev/null 2>&1; then
-      apt-get update
-      apt-get install -y --no-install-recommends python3
+      apt_get update
+      apt_get install -y --no-install-recommends python3
       rm -rf /var/lib/apt/lists/*
     fi
     ;;
   openclaw)
-    # OpenClaw is a Node.js application and requires Node.js 22+. The base
-    # sandbox image does not guarantee a new-enough Node, so install it via
-    # NodeSource when missing or older than v22 before running OpenClaw's
-    # installer. The agent's start script also relies on python3 for the
-    # Ollama relay (shared with kimi), so ensure it is present too.
-    need_node=0
-    if ! command -v node >/dev/null 2>&1; then
-      need_node=1
-    else
-      node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-      if [ "${node_major}" -lt 22 ]; then
-        need_node=1
-      fi
-    fi
-    if [ "${need_node}" -eq 1 ]; then
-      curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-      apt-get install -y --no-install-recommends nodejs
-      rm -rf /var/lib/apt/lists/*
-    fi
+    # OpenClaw is a Node.js application and requires Node.js 22+. Install it
+    # from the official tarball when the base image's Node is missing or too
+    # old. The agent's start script also relies on python3 for the Ollama
+    # relay (shared with kimi), so ensure it is present too.
+    ensure_node_min 22 0
     if ! command -v openclaw >/dev/null 2>&1; then
       curl -fsSL https://openclaw.ai/install.sh | bash
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-      apt-get update
-      apt-get install -y --no-install-recommends python3
+      apt_get update
+      apt_get install -y --no-install-recommends python3
       rm -rf /var/lib/apt/lists/*
     fi
     # Make Python usable for a coding agent: provide a "python" command,
@@ -190,8 +273,8 @@ case "$CLOMA_AGENT" in
     # global pip installs is counterproductive here. Removing the
     # EXTERNALLY-MANAGED marker avoids needing --break-system-packages on
     # every call (which a small model will forget to pass).
-    apt-get update
-    apt-get install -y --no-install-recommends python3-pip python3-venv
+    apt_get update
+    apt_get install -y --no-install-recommends python3-pip python3-venv
     rm -rf /var/lib/apt/lists/*
     ln -sf "$(command -v python3)" /usr/local/bin/python
     rm -f /usr/lib/python3.*/EXTERNALLY-MANAGED
@@ -219,8 +302,8 @@ case "$CLOMA_AGENT" in
       curl -fsSL https://junie.jetbrains.com/install-eap.sh | bash
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-      apt-get update
-      apt-get install -y --no-install-recommends python3
+      apt_get update
+      apt_get install -y --no-install-recommends python3
       rm -rf /var/lib/apt/lists/*
     fi
     ;;
@@ -228,61 +311,33 @@ case "$CLOMA_AGENT" in
     # Pi coding agent (pi.dev). Pi is a Node.js application (npm package
     # @earendil-works/pi-coding-agent) whose official installer requires
     # Node.js 22.19+ and npm; the base sandbox image does not guarantee a
-    # new-enough Node, so install Node 22 via NodeSource when missing or
-    # older than 22.19 before running Pi's installer. The installer is
+    # new-enough Node, so install Node 22.19 from the official tarball when
+    # missing or too old before running Pi's installer. The installer is
     # non-interactive when no TTY is attached (provisioning runs headless),
     # which is how it is invoked here. The agent's start script runs the
     # shared python3 Ollama relay (same as kimi/openclaw/junie) to bridge
     # Pi's Node fetch to the host Ollama through cloma's non-tunneling
     # proxy, so ensure python3 is present too.
-    need_node=0
-    if ! command -v node >/dev/null 2>&1; then
-      need_node=1
-    else
-      node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-      node_minor="$(node -p 'process.versions.node.split(".")[1]' 2>/dev/null || echo 0)"
-      if [ "${node_major}" -lt 22 ] || { [ "${node_major}" -eq 22 ] && [ "${node_minor}" -lt 19 ]; }; then
-        need_node=1
-      fi
-    fi
-    if [ "${need_node}" -eq 1 ]; then
-      curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-      apt-get install -y --no-install-recommends nodejs
-      rm -rf /var/lib/apt/lists/*
-    fi
+    ensure_node_min 22 19
     if ! command -v pi >/dev/null 2>&1; then
       curl -fsSL https://pi.dev/install.sh | sh
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-      apt-get update
-      apt-get install -y --no-install-recommends python3
+      apt_get update
+      apt_get install -y --no-install-recommends python3
       rm -rf /var/lib/apt/lists/*
     fi
     ;;
   dsh)
     # DeepSeek Harness (dsh) is a Node.js application (npm package
     # @deepseek-ai/dsh) requiring Node.js ^22.19 || >=24. The base sandbox
-    # image does not guarantee a new-enough Node, so install Node 22 via
-    # NodeSource when missing or older than 22.19 before installing dsh
+    # image does not guarantee a new-enough Node, so install Node 22.19 from
+    # the official tarball when missing or too old before installing dsh
     # globally with npm. The agent's start script runs the shared python3
     # Ollama relay (same as kimi/openclaw/junie/pi) to bridge dsh's Node fetch
     # to the host Ollama through cloma's non-tunneling proxy, so ensure python3
     # is present too.
-    need_node=0
-    if ! command -v node >/dev/null 2>&1; then
-      need_node=1
-    else
-      node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-      node_minor="$(node -p 'process.versions.node.split(".")[1]' 2>/dev/null || echo 0)"
-      if [ "${node_major}" -lt 22 ] || { [ "${node_major}" -eq 22 ] && [ "${node_minor}" -lt 19 ]; }; then
-        need_node=1
-      fi
-    fi
-    if [ "${need_node}" -eq 1 ]; then
-      curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-      apt-get install -y --no-install-recommends nodejs
-      rm -rf /var/lib/apt/lists/*
-    fi
+    ensure_node_min 22 19
     if ! command -v dsh >/dev/null 2>&1; then
       # The proxy can take a moment to accept connections right after the
       # sandbox boots; retry so a transient ECONNREFUSED does not fail
@@ -302,8 +357,8 @@ case "$CLOMA_AGENT" in
       fi
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-      apt-get update
-      apt-get install -y --no-install-recommends python3
+      apt_get update
+      apt_get install -y --no-install-recommends python3
       rm -rf /var/lib/apt/lists/*
     fi
     ;;
@@ -313,6 +368,29 @@ case "$CLOMA_AGENT" in
     fi
     ;;
 esac
+
+# Provisioning runs as root, and some agent installers write into the agent
+# user's home because the backend keeps HOME=/home/agent for root (observed:
+# Pi scaffolds ~/.pi/agent/models.json as root). Left root-owned, the start
+# script cannot rewrite those files when it runs as agent ("models.json:
+# Permission denied"), and a template cannot overlay them. Hand the known
+# agent config directories back to the agent user, and make them writable.
+#
+# find -xdev does not descend into mounted filesystems, which keeps the
+# read-only sbx skills mount (~/.claude/skills) untouched.
+fix_agent_dir() {
+	local d="$1"
+	[ -e "$d" ] || return 0
+	find "$d" -xdev -exec chown -h agent:agent {} + 2>/dev/null || true
+	find "$d" -xdev \( -type f -o -type d \) -exec chmod u+rwX {} + 2>/dev/null || true
+}
+for d in \
+  /home/agent/.claude /home/agent/.agents \
+  /home/agent/.pi /home/agent/.openclaw /home/agent/.kimi-code \
+  /home/agent/.grok /home/agent/.junie /home/agent/.dsh \
+  /home/agent/.local /home/agent/.npm /home/agent/.cache /home/agent/.config; do
+	fix_agent_dir "$d"
+done
 
 # Ensure start script directory exists
 install -d -m 0755 /usr/local/bin
@@ -346,7 +424,7 @@ printf "Start script installed successfully\n"
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to provision sandbox: %w", err)
+		return fmt.Errorf("provision script failed: %w", err)
 	}
 
 	return nil

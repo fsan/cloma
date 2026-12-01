@@ -56,6 +56,32 @@ type sandboxMeta struct {
 	// and the menu bar app can show what the sandbox may reach. Nil for
 	// sandboxes launched before policies were recorded.
 	NetworkPolicy *NetworkPolicy `json:"network_policy,omitempty"`
+
+	// Template records the template layer applied at the last launch, so
+	// `cloma list` and the menu bar app can show which template is in use.
+	// Nil when the sandbox has no template.
+	Template *TemplateInfo `json:"template,omitempty"`
+}
+
+// TemplateInfo records the template layer associated with a sandbox. The hash
+// is the content hash of the payload as resolved on the host; it lets the CLI
+// and UI show exactly which version of a template was applied.
+type TemplateInfo struct {
+	Name      string    `json:"name,omitempty"`
+	Source    string    `json:"source,omitempty"`
+	Hash      string    `json:"hash,omitempty"`
+	AppliedAt time.Time `json:"applied_at,omitempty"`
+}
+
+// ShortHash returns the first 12 characters of the hash for display.
+func (t *TemplateInfo) ShortHash() string {
+	if t == nil {
+		return ""
+	}
+	if len(t.Hash) > 12 {
+		return t.Hash[:12]
+	}
+	return t.Hash
 }
 
 // StoreWorkspace records the workspace path associated with a sandbox name.
@@ -147,6 +173,39 @@ func GetStoredNetworkPolicy(sandboxName string) (*NetworkPolicy, error) {
 		return nil, err
 	}
 	return meta.NetworkPolicy, nil
+}
+
+// StoreTemplate records the template layer for a sandbox name, preserving the
+// other metadata fields. Passing nil clears the record.
+func StoreTemplate(sandboxName string, info *TemplateInfo) error {
+	meta, err := readMeta(sandboxName)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to read metadata for sandbox %s: %w", sandboxName, err)
+	}
+	meta.Template = info
+
+	data, err := jsonMarshal(meta)
+	if err != nil {
+		return fmt.Errorf("failed to encode metadata for sandbox %s: %w", sandboxName, err)
+	}
+	dir := filepath.Dir(registryPath(sandboxName))
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create sandbox registry directory: %w", err)
+	}
+	if err := os.WriteFile(registryPath(sandboxName), data, 0644); err != nil {
+		return fmt.Errorf("failed to store template for sandbox %s: %w", sandboxName, err)
+	}
+	return nil
+}
+
+// GetStoredTemplate returns the template recorded for a sandbox name. Returns
+// nil and nil when no record exists or the sandbox has no template.
+func GetStoredTemplate(sandboxName string) (*TemplateInfo, error) {
+	meta, err := GetMetadata(sandboxName)
+	if err != nil {
+		return nil, err
+	}
+	return meta.Template, nil
 }
 
 // GetStoredAgent returns the agent recorded for a sandbox name.

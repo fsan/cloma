@@ -28,6 +28,8 @@ CLOMA_AGENT="${CLOMA_AGENT:-claude}"
 CLOMA_MODEL="${CLOMA_MODEL:-glm-5:cloud}"
 CLOMA_OLLAMA_URL="${CLOMA_OLLAMA_URL:-http://host.docker.internal:11434}"
 CLOMA_FLAGS="${CLOMA_FLAGS:-}"
+CLOMA_TEMPLATE_DIR="${CLOMA_TEMPLATE_DIR:-}"
+CLOMA_TEMPLATE_NAME="${CLOMA_TEMPLATE_NAME:-}"
 WORKSPACE="${WORKSPACE:-$PWD}"
 
 # Make sure the per-user agent install locations are on PATH
@@ -289,9 +291,9 @@ launch_claude() {
   printf '\n'
 
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec claude --model "${CLOMA_MODEL}" ${CLOMA_FLAGS}
+    exec_agent claude --model "${CLOMA_MODEL}" ${CLOMA_FLAGS}
   else
-    exec claude --model "${CLOMA_MODEL}"
+    exec_agent claude --model "${CLOMA_MODEL}"
   fi
 }
 
@@ -307,9 +309,9 @@ launch_grok() {
 
   # The `-m ollama` selects the custom model entry written by write_grok_config.
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec grok -m ollama ${CLOMA_FLAGS}
+    exec_agent grok -m ollama ${CLOMA_FLAGS}
   else
-    exec grok -m ollama
+    exec_agent grok -m ollama
   fi
 }
 
@@ -570,9 +572,9 @@ launch_kimi() {
 
   # `-m ollama` selects the custom model entry written by write_kimi_config.
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec kimi -m ollama ${CLOMA_FLAGS}
+    exec_agent kimi -m ollama ${CLOMA_FLAGS}
   else
-    exec kimi -m ollama
+    exec_agent kimi -m ollama
   fi
 }
 
@@ -866,9 +868,9 @@ launch_openclaw() {
   if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
     log_info "Launching OpenClaw gateway (Telegram bot) with model: ollama (${CLOMA_MODEL})"
     if [ -n "${CLOMA_FLAGS}" ]; then
-      exec openclaw gateway run ${CLOMA_FLAGS}
+      exec_agent openclaw gateway run ${CLOMA_FLAGS}
     else
-      exec openclaw gateway run
+      exec_agent openclaw gateway run
     fi
   fi
 
@@ -880,9 +882,9 @@ launch_openclaw() {
 
   log_info "Launching OpenClaw with model: ollama (${CLOMA_MODEL})"
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec openclaw ${CLOMA_FLAGS}
+    exec_agent openclaw ${CLOMA_FLAGS}
   else
-    exec openclaw
+    exec_agent openclaw
   fi
 }
 
@@ -1036,7 +1038,7 @@ launch_junie() {
     # shellcheck disable=SC2086
     junie_args+=( ${CLOMA_FLAGS} )
   fi
-  exec junie "${junie_args[@]}"
+  exec_agent junie "${junie_args[@]}"
 }
 
 # Write Pi's custom provider config so it targets the local relay (which
@@ -1057,7 +1059,11 @@ write_pi_config() {
 
   local relay_base="http://127.0.0.1:${OLLAMA_RELAY_PORT}"
 
-  cat > "${models_file}" <<EOF
+  # Write via a temp file and rename. Replacing the file only needs write
+  # permission on the directory, so a stale root-owned/read-only models.json
+  # from an older provisioning run does not block the launch.
+  local tmp="${models_file}.tmp.$$"
+  cat > "${tmp}" <<EOF
 {
   "providers": {
     "ollama": {
@@ -1075,6 +1081,7 @@ write_pi_config() {
   }
 }
 EOF
+  mv -f "${tmp}" "${models_file}"
 
   log_info "Wrote pi models config to ${models_file} (baseUrl=${relay_base}/v1)"
 }
@@ -1154,9 +1161,9 @@ launch_pi() {
   # `--model ollama/<id>` selects the custom provider entry + model written by
   # write_pi_config.
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec pi --model "ollama/${CLOMA_MODEL}" ${CLOMA_FLAGS}
+    exec_agent pi --model "ollama/${CLOMA_MODEL}" ${CLOMA_FLAGS}
   else
-    exec pi --model "ollama/${CLOMA_MODEL}"
+    exec_agent pi --model "ollama/${CLOMA_MODEL}"
   fi
 }
 
@@ -1224,10 +1231,36 @@ launch_dsh() {
   printf '\n'
 
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec dsh web --no-open --port "${web_port}" ${CLOMA_FLAGS}
+    exec_agent dsh web --no-open --port "${web_port}" ${CLOMA_FLAGS}
   else
-    exec dsh web --no-open --port "${web_port}"
+    exec_agent dsh web --no-open --port "${web_port}"
   fi
+}
+
+# Apply the user's template layer over $HOME.
+#
+# cloma stages the payload at CLOMA_TEMPLATE_DIR before launch. Applying it
+# here — after the agent's generated configuration has been written, and
+# immediately before the agent starts — makes the template the topmost layer:
+# files the template provides win over generated configuration on every launch.
+apply_template() {
+  # Apply at most once per launch: main() calls this right after generated
+  # config is written, and exec_agent calls it again immediately before exec.
+  if [ "${CLOMA_TEMPLATE_APPLIED:-0}" = "1" ]; then
+    return 0
+  fi
+  [ -n "${CLOMA_TEMPLATE_DIR:-}" ] || return 0
+  [ -d "${CLOMA_TEMPLATE_DIR}" ] || return 0
+  log_info "Applying template: ${CLOMA_TEMPLATE_NAME:-${CLOMA_TEMPLATE_DIR}}"
+  tar -C "${CLOMA_TEMPLATE_DIR}" -cf - . | tar -C "${HOME}" -xf -
+  CLOMA_TEMPLATE_APPLIED=1
+}
+
+# exec_agent applies the template layer, then replaces this shell with the
+# agent process.
+exec_agent() {
+  apply_template
+  exec "$@"
 }
 
 # Main entry point
@@ -1249,33 +1282,46 @@ main() {
   # Make sure the selected agent CLI is present
   ensure_agent_installed
 
-  # Launch the selected agent
+  # Launch the selected agent.
+  #
+  # The template layer is applied after the agent's generated configuration is
+  # written but before launch_* does anything that reads that configuration
+  # (starting a relay or gateway, for example). exec_agent calls
+  # apply_template again right before the final exec; the helper is idempotent
+  # so the payload is only overlaid once per launch.
   case "${CLOMA_AGENT}" in
     claude)
+      apply_template
       launch_claude
       ;;
     grok)
       write_grok_config
+      apply_template
       launch_grok
       ;;
     kimi)
       write_kimi_config
+      apply_template
       launch_kimi
       ;;
     openclaw)
       write_openclaw_config
+      apply_template
       launch_openclaw
       ;;
     junie)
       write_junie_config
+      apply_template
       launch_junie
       ;;
     pi)
       write_pi_config
+      apply_template
       launch_pi
       ;;
     dsh)
       write_dsh_config
+      apply_template
       launch_dsh
       ;;
     *)

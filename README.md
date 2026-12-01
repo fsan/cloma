@@ -208,6 +208,11 @@ cloma --flags '--allow-dangerously-skip-permissions'
 
 # Combine options
 cloma -w ~/myproject -m glm-4.7-flash --flags '--verbose'
+
+# Apply a template layer (see Templates below)
+cloma --template my-claude
+cloma -t ./team-setup.zip
+cloma --no-template    # ignore a template recorded for an existing sandbox
 ```
 
 ### Choosing the code agent
@@ -723,7 +728,8 @@ mount on Linux; it is ignored by the `/tmp` fallback.
 ### `cloma list`
 
 List all cloma-managed sandboxes. The output includes the sandbox name,
-status, agent, creation time, and workspace path.
+status, agent, template layer, creation time, network policy, and workspace
+path.
 
 ```bash
 # Human-readable output
@@ -733,10 +739,10 @@ cloma list
 cloma list --json
 
 # Example output:
-# NAME                              STATUS    AGENT    CREATED               WORKSPACE
-# --------------------------------------------------------------------------------------------------------------
-# cloma-myproject-a1b2c3d4          running   claude   2026-08-18 15:04:05   myproject
-# cloma-another-project-e5f6g7h8    stopped   grok     2026-08-18 14:22:10   another-project
+# NAME                            STATUS    AGENT    TEMPLATE    CREATED               POLICY        WORKSPACE
+# ----------------------------------------------------------------------------------------------------------------------------
+# cloma-myproject-a1b2c3d4        running   claude   my-claude   2026-08-18 15:04:05   :11434        myproject
+# cloma-another-project-e5f6g7h8  stopped   grok     -           2026-08-18 14:22:10   :11434 :8881   another-project
 ```
 
 ### `cloma shell`
@@ -800,9 +806,9 @@ cloma doctor --json
 # Checking model glm-5:cloud... OK
 # Checking workspace directory... OK
 #   /Users/you/myproject
-# Checking warm template... WARN
-#   Warm template not found: cloma-sandbox-template:warm
-#   First run will be slower. Warm templates are optional.
+# Checking warm base image... WARN
+#   Warm base image not found: cloma-sandbox-template:warm
+#   First run will be slower. Warm base images are optional.
 # Checking sandbox... OK
 #   cloma-myproject-a1b2c3d4 (stopped)
 #
@@ -939,7 +945,8 @@ each agent's section:
 | `CLOMA_MODEL` | AI model to use (default: `glm-5:cloud`) |
 | `OLLAMA_PORT` | Host Ollama port (default: `11434`) |
 | `OLLAMA_URL` | Ollama base URL (default: `http://localhost:11434`) |
-| `CLOMA_TEMPLATE_TAG` | Template image tag (default: `cloma-sandbox-template:warm`) |
+| `CLOMA_TEMPLATE` | Default template layer: a registry name, directory, or `.zip` (default: none) |
+| `CLOMA_BASE_IMAGE` | Warm base-image tag (default: `cloma-sandbox-template:warm`; `CLOMA_TEMPLATE_TAG` is a deprecated alias) |
 | `CLOMA_STATE_DIR` | State directory (default: `~/.cloma`) |
 | `CLOMA_WORKSPACES_DIR` | Workspaces directory (default: `~/.cloma/workspaces`) |
 
@@ -966,23 +973,138 @@ All state is stored in `~/.cloma/`:
 ```
 ~/.cloma/
 ├── config.yaml           # Configuration (optional)
+├── sandboxes/           # Per-sandbox metadata (workspace, agent, policy, template)
+├── templates/           # User template layers, one directory per template
+│   └── my-claude/
 └── workspaces/          # Random workspaces created by `cloma`
     ├── cloma-a1b2c3d4/
     └── cloma-e5f6g7h8/
 ```
 
-## Warm Templates (Optional)
+## Templates
 
-Warm templates pre-install dependencies for faster sandbox startup.
+A **template** is a user-provided content layer that cloma expands inside the
+sandbox before it hands control to the agent. Use it to ship a preconfigured
+Claude Code setup, a Pi agent profile, shared skills, or any other files that
+mirror the agent user's home directory.
 
-Templates live in the sandbox runtime's own store. Create one from a
+Two ready-to-import examples live in [`templates/`](templates/):
+`pi-learning` (learning-focused Pi skills and a spaced-repetition tool) and
+`openclaw-flights` (privacy-conscious flight-price research). Import them with
+`cloma template import ./templates/<name> --name <name>`.
+
+This is a different layer from the **warm base image** below: the base image
+pre-installs OS dependencies and speeds up sandbox creation; the template adds
+your files on top on every launch.
+
+### Layout
+
+A template's contents mirror `/home/agent` in the sandbox. For example:
+
+```
+~/.cloma/templates/my-claude/
+├── template.yaml          # optional manifest
+└── .claude/
+    ├── settings.json
+    ├── CLAUDE.md
+    └── skills/
+```
+
+`template.yaml` is optional:
+
+```yaml
+name: my-claude              # display name for path/zip templates
+description: Team Claude Code setup
+version: "1"
+agents: [claude, pi]         # optional: restrict which agents may use it
+```
+
+For a template in `~/.cloma/templates`, the registry directory name — the name
+you import it under — is the name used by `--template`, `cloma list`, and
+`cloma template rm`; the manifest `name` is used only for directory and zip
+templates passed by path.
+
+`template.yaml`, `.git`, `.DS_Store`, and symlinks are never copied into the
+sandbox.
+
+### Resolution and lifecycle
+
+Templates are resolved from, in order:
+
+1. A path passed explicitly (a directory, or a `.zip`).
+2. A name in `~/.cloma/templates/<name>`.
+
+There is deliberately **no automatic discovery from the workspace**, so a
+repository cannot inject configuration without being named explicitly.
+
+On every launch cloma stages the template in the sandbox and
+`start-agent.sh` overlays it onto `$HOME` immediately before starting the
+agent — after the agent's generated configuration has been written. Template
+files therefore win over generated config, and changes to the template on the
+host take effect on the next `cloma run`.
+
+When a sandbox already has a template recorded, later runs without
+`--template` keep using it. Pass `--no-template` to clear it.
+
+### Managing templates
+
+```bash
+# Scaffold an empty template in the registry
+cloma template new my-claude
+
+# List and inspect templates
+cloma template list
+cloma template show my-claude
+
+# Import an existing directory or .zip
+cloma template import ./team-setup.zip --name team-setup
+
+# Apply a changed template to a running/stopped sandbox without relaunching
+cloma template apply cloma-demo my-claude
+
+# Remove from the registry
+cloma template rm my-claude --force
+```
+
+`cloma list` shows a `TEMPLATE` column, and `cloma list --json` includes a
+`template` object (`name`, `source`, `hash`, `applied_at`). The menu bar app
+shows a `template: <name>` tag on each sandbox card and can group by template.
+
+### Exporting a template from a sandbox
+
+```bash
+cloma template export cloma-demo --name my-claude
+```
+
+This works for running or stopped sandboxes (exec wakes a stopped one). By
+default it captures the agent's config directory (for example `~/.claude` for
+Claude Code) with a curated allowlist and filters out credential-like files,
+caches, logs, and session transcripts:
+
+```bash
+# Add an in-sandbox path
+cloma template export cloma-demo --name my-claude --path ~/.claude/skills
+
+# Disable the secret filter (review the result before sharing!)
+cloma template export cloma-demo --name my-claude --include-secrets
+```
+
+The export can include configuration that cloma generated for a specific run
+(for example a provider `baseUrl`). Since template files win on every launch,
+review those files and delete them if you want cloma to regenerate them.
+
+## Warm Base Images (Optional)
+
+Warm base images pre-install dependencies for faster sandbox startup.
+
+Base images live in the sandbox runtime's own store. Create one from a
 provisioned sandbox with `sbx template save`, then list it with
 `sbx template ls`; cloma detects it with `sbx template ls -q` and passes it as
-`sbx create -t <tag>`. On the legacy `docker sandbox` plugin, templates come
+`sbx create -t <tag>`. On the legacy `docker sandbox` plugin, base images come
 from Docker's image store instead:
 
 ```bash
-# Legacy plugin only: build a template image with Docker
+# Legacy plugin only: build a base image with Docker
 docker build -t cloma-sandbox-template:warm -f Dockerfile.template .
 ```
 
@@ -1051,7 +1173,7 @@ cloma/
 
 `internal/sandbox/start-agent.sh` is the agent entry script, embedded into
 the binary via `go:embed` and provisioned into each sandbox. `image/start-agent.sh`
-is kept as an identical mirror (used when building the warm template image) —
+is kept as an identical mirror (used when building the warm base image) —
 the two must stay in sync.
 
 ### Building

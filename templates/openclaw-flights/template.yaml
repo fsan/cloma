@@ -1,0 +1,4 @@
+name: openclaw-flights
+description: Privacy-conscious flight-price research for OpenClaw, with fresh-session browsing, neutral URL hygiene, fare normalization, and flexible date/route playbooks.
+version: "1"
+agents: [openclaw]

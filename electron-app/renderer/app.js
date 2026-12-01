@@ -37,7 +37,7 @@ const els = {
 let busy = new Set(); // names currently being acted upon
 
 // View state: grouping and sorting preferences (persisted across refreshes).
-let groupBy = 'none';   // 'none' | 'workspace' | 'agent'
+let groupBy = 'none';   // 'none' | 'workspace' | 'agent' | 'template'
 let sortBy = 'name';    // 'name' | 'created'
 
 // Cache of the most recent sandbox data so we can re-render when the user
@@ -67,6 +67,7 @@ function statusLabel(status) {
 function groupKey(sb) {
   if (groupBy === 'workspace') return sb.workspace || '<unknown>';
   if (groupBy === 'agent') return sb.agent || '<unknown>';
+  if (groupBy === 'template') return (sb.template && sb.template.name) || 'no template';
   return '';
 }
 
@@ -142,6 +143,15 @@ function renderSandboxItem(sb) {
 
   const metaParts = [];
   if (agent) metaParts.push(`<span class="meta-tag meta-agent">${agent}</span>`);
+  // Template layer applied at the last launch. The tooltip shows its source
+  // and content hash so it is clear which version is in use.
+  const tpl = sb.template;
+  if (tpl && tpl.name) {
+    const tplTitle = [tpl.source, tpl.hash ? `sha256:${tpl.hash}` : '']
+      .filter(Boolean).join(' · ');
+    metaParts.push(
+      `<span class="meta-tag meta-template" title="${escapeHtml(tplTitle)}">template: ${escapeHtml(tpl.name)}</span>`);
+  }
   if (created) metaParts.push(`<span class="meta-tag meta-created" title="${escapeHtml(sb.created)}">${escapeHtml(created)}</span>`);
 
   // Network policy recorded at the last launch: allowed entries as green

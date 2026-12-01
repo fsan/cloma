@@ -26,7 +26,9 @@ const (
 	// DefaultOllamaURL is the default URL for Ollama.
 	DefaultOllamaURL = "http://localhost:11434"
 
-	// DefaultTemplateTag is the default Docker template image tag.
+	// DefaultTemplateTag is the default warm base-image tag. It is the image
+	// the sandbox is created from, not a user template layer (see the
+	// "template" config key for that).
 	DefaultTemplateTag = "claude-code-sandbox-template:warm"
 
 	// StateDirName is the name of the state directory in the user's home.
@@ -51,8 +53,12 @@ type Config struct {
 	// OllamaURL is the URL where Ollama is accessible.
 	OllamaURL string
 
-	// TemplateTag is the Docker image tag for the sandbox template.
+	// TemplateTag is the warm base-image tag the sandbox is created from.
 	TemplateTag string
+
+	// Template is the default user template layer (a registry name, a
+	// directory, or a .zip). Empty means no template.
+	Template string
 
 	// StateDir is the path to the state directory (~/.cloma).
 	StateDir string
@@ -70,6 +76,7 @@ func Initialize() error {
 	viper.SetDefault("ollama_port", DefaultOllamaPort)
 	viper.SetDefault("ollama_url", DefaultOllamaURL)
 	viper.SetDefault("template_tag", DefaultTemplateTag)
+	viper.SetDefault("template", "")
 
 	// Bind environment variables
 	viper.SetEnvPrefix("CLOMA")
@@ -79,7 +86,10 @@ func Initialize() error {
 	// Also support OLLAMA_PORT and OLLAMA_URL directly
 	viper.BindEnv("ollama_port", "OLLAMA_PORT")
 	viper.BindEnv("ollama_url", "OLLAMA_URL")
-	viper.BindEnv("template_tag", "CLOMA_TEMPLATE_TAG")
+	// CLOMA_BASE_IMAGE is the new name for the warm base image; keep
+	// CLOMA_TEMPLATE_TAG working for existing installs.
+	viper.BindEnv("template_tag", "CLOMA_BASE_IMAGE", "CLOMA_TEMPLATE_TAG")
+	viper.BindEnv("template", "CLOMA_TEMPLATE")
 
 	// Get home directory for state paths
 	home, err := os.UserHomeDir()
@@ -108,6 +118,7 @@ func Get() *Config {
 		OllamaPort:    viper.GetInt("ollama_port"),
 		OllamaURL:     viper.GetString("ollama_url"),
 		TemplateTag:   viper.GetString("template_tag"),
+		Template:      viper.GetString("template"),
 		StateDir:      viper.GetString("state_dir"),
 		WorkspacesDir: viper.GetString("workspaces_dir"),
 	}
@@ -173,7 +184,12 @@ func GetOllamaURL() string {
 	return viper.GetString("ollama_url")
 }
 
-// GetTemplateTag returns the configured template tag.
+// GetTemplateTag returns the configured warm base-image tag.
 func GetTemplateTag() string {
 	return viper.GetString("template_tag")
+}
+
+// GetTemplate returns the configured default user template layer.
+func GetTemplate() string {
+	return viper.GetString("template")
 }

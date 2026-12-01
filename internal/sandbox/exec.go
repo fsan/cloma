@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -62,6 +63,64 @@ func Exec(sandboxName string, cmd ...string) (string, error) {
 	}
 
 	return stdout.String(), nil
+}
+
+// ExecStream runs a command in the sandbox with input attached to stdin. It
+// is used to stream a template archive into the sandbox. When user is empty
+// the backend's default user is used.
+func ExecStream(sandboxName, user string, input io.Reader, cmd ...string) error {
+	backend := DetectBackend()
+	args := []string{"exec"}
+	if input != nil {
+		args = append(args, "-i")
+	}
+	if !backend.IsSBX() && user == "root" {
+		args = append(args, "--privileged")
+	}
+	if user != "" {
+		args = append(args, "-u", user)
+	}
+	args = append(args, sandboxName)
+	args = append(args, cmd...)
+
+	c := backend.Command(args...)
+	c.Stdin = input
+	c.Stdout = io.Discard
+
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+
+	if err := c.Run(); err != nil {
+		return CommandError("command failed", err, stderr.Bytes())
+	}
+	return nil
+}
+
+// ExecCapture runs a command in the sandbox and returns its stdout bytes. It
+// is used to stream a template export out of the sandbox, so stdout must not
+// be interpreted as text.
+func ExecCapture(sandboxName, user string, cmd ...string) ([]byte, error) {
+	backend := DetectBackend()
+	args := []string{"exec"}
+	if !backend.IsSBX() && user == "root" {
+		args = append(args, "--privileged")
+	}
+	if user != "" {
+		args = append(args, "-u", user)
+	}
+	args = append(args, sandboxName)
+	args = append(args, cmd...)
+
+	c := backend.Command(args...)
+
+	var stdout, stderr bytes.Buffer
+	c.Stdout = &stdout
+	c.Stderr = &stderr
+
+	if err := c.Run(); err != nil {
+		return nil, CommandError("command failed", err, stderr.Bytes())
+	}
+	return stdout.Bytes(), nil
 }
 
 // ExecWithPrivilege runs a privileged command in the sandbox as root.

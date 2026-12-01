@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "defaultThinkingLevel": "high",
+  "enableSkillCommands": true,
+  "enableAnalytics": false,
+  "compaction": {
+    "enabled": true
+  }
+}

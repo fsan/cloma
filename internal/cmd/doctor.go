@@ -25,7 +25,7 @@ This command checks:
   2. Ollama connectivity
   3. Model availability in Ollama
   4. Workspace directory
-  5. Warm template availability
+  5. Warm base-image availability
   6. Sandbox status
 
 Exit codes:
@@ -159,8 +159,8 @@ func runChecksJSON(model, ollamaURL, templateTag, resolvedWorkspace, sandboxName
 		*errors++
 	}
 
-	// Check 6: Template
-	check = checkTemplate(templateTag)
+	// Check 6: Warm base image
+	check = checkBaseImage(templateTag)
 	checks = append(checks, check)
 	if check.Status == "WARN" {
 		*warnings++
@@ -212,9 +212,9 @@ func runChecksText(model, ollamaURL, templateTag, resolvedWorkspace, sandboxName
 		*errors++
 	}
 
-	// Check 6: Template
-	fmt.Print("Checking warm template... ")
-	check = checkTemplate(templateTag)
+	// Check 6: Warm base image
+	fmt.Print("Checking warm base image... ")
+	check = checkBaseImage(templateTag)
 	checks = append(checks, check)
 	printCheckResult(check, true)
 	if check.Status == "WARN" {
@@ -335,7 +335,7 @@ func checkWorkspace(workspace string) CheckResult {
 	}
 }
 
-func checkTemplate(templateTag string) CheckResult {
+func checkBaseImage(templateTag string) CheckResult {
 	// sbx keeps templates in its own store; the legacy plugin reuses Docker's
 	// image store.
 	exists := false
@@ -355,15 +355,15 @@ func checkTemplate(templateTag string) CheckResult {
 
 	if !exists {
 		return CheckResult{
-			Name:    "Template",
+			Name:    "BaseImage",
 			Status:  "WARN",
-			Message: fmt.Sprintf("Warm template not found: %s", templateTag),
-			Hint:    "First run will be slower. Warm templates are optional.",
+			Message: fmt.Sprintf("Warm base image not found: %s", templateTag),
+			Hint:    "First run will be slower. Warm base images are optional.",
 		}
 	}
 
 	return CheckResult{
-		Name:    "Template",
+		Name:    "BaseImage",
 		Status:  "OK",
 		Message: templateTag,
 	}

@@ -1,0 +1,4 @@
+name: pi-learning
+description: Learning-focused Pi setup with Socratic tutoring, retrieval practice, source evaluation, concept mapping, and a spaced-repetition tool.
+version: "1"
+agents: [pi]

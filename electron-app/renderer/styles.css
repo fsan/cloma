@@ -327,6 +327,13 @@ body {
   background: rgba(59, 130, 246, 0.1);
 }
 
+/* Template layer applied to the sandbox. */
+.meta-template {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+}
+
 /* Network policy tags: "net" label, allowed entries (green), blocked (red).
    Rendered inline in their own group so they read as one unit. */
 .sandbox-net {

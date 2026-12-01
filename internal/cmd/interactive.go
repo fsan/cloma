@@ -292,6 +292,24 @@ func interactiveSetup() error {
 		return err
 	}
 
+	// Template layer: an empty answer keeps the template recorded for an
+	// existing sandbox (or the configured default); "none" explicitly clears
+	// it, which is how a plain `cloma run` disables one.
+	templateDefault := runTemplate
+	if templateDefault == "" && !runNoTemplate {
+		templateDefault = config.GetTemplate()
+	}
+	answer, err := promptString("Template layer (name, directory, or .zip; 'none' clears)", templateDefault)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(answer), "none") {
+		runTemplate = ""
+		runNoTemplate = true
+	} else {
+		runTemplate = answer
+	}
+
 	fmt.Println("Environment variables to inject into the sandbox (KEY=VALUE).")
 	for {
 		e, err := promptString("Add env var (empty = done)", "")
@@ -346,6 +364,14 @@ func interactiveSetup() error {
 	}
 	if runFlags != "" {
 		fmt.Printf("  Flags:     %s\n", runFlags)
+	}
+	switch {
+	case runNoTemplate:
+		fmt.Printf("  Template:  none\n")
+	case runTemplate != "":
+		fmt.Printf("  Template:  %s\n", runTemplate)
+	default:
+		fmt.Printf("  Template:  (recorded, if any)\n")
 	}
 	if len(runEnv) > 0 {
 		fmt.Printf("  Env:       %s\n", strings.Join(runEnv, " "))

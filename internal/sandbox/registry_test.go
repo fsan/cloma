@@ -193,6 +193,51 @@ func TestStoreMetadataPreservesAgentOnReuse(t *testing.T) {
 
 // TestReadMetaLegacyPlainText verifies that old registry files containing only
 // the workspace path as plain text are read correctly (backward compatibility).
+func TestStoreAndGetTemplate(t *testing.T) {
+	_, cleanup := withTempHome(t)
+	defer cleanup()
+
+	if err := StoreMetadata("cloma-tpl", "/ws", "claude"); err != nil {
+		t.Fatalf("StoreMetadata: %v", err)
+	}
+	info := &TemplateInfo{
+		Name:      "my-claude",
+		Source:    "/tmp/my-claude",
+		Hash:      "0123456789abcdef0123",
+		AppliedAt: time.Now().UTC().Truncate(time.Second),
+	}
+	if err := StoreTemplate("cloma-tpl", info); err != nil {
+		t.Fatalf("StoreTemplate: %v", err)
+	}
+
+	got, err := GetStoredTemplate("cloma-tpl")
+	if err != nil {
+		t.Fatalf("GetStoredTemplate: %v", err)
+	}
+	if got == nil || got.Name != info.Name || got.Hash != info.Hash {
+		t.Fatalf("GetStoredTemplate = %+v, want %+v", got, info)
+	}
+	if got.ShortHash() != "0123456789ab" {
+		t.Errorf("ShortHash = %q", got.ShortHash())
+	}
+
+	// Storing the template must not disturb the workspace or agent.
+	if ws, _ := GetStoredWorkspace("cloma-tpl"); ws != "/ws" {
+		t.Errorf("workspace = %q, want /ws", ws)
+	}
+	if agent, _ := GetStoredAgent("cloma-tpl"); agent != "claude" {
+		t.Errorf("agent = %q, want claude", agent)
+	}
+
+	// Clearing the template removes it.
+	if err := StoreTemplate("cloma-tpl", nil); err != nil {
+		t.Fatalf("clear StoreTemplate: %v", err)
+	}
+	if got, _ := GetStoredTemplate("cloma-tpl"); got != nil {
+		t.Errorf("template not cleared: %+v", got)
+	}
+}
+
 func TestReadMetaLegacyPlainText(t *testing.T) {
 	home, cleanup := withTempHome(t)
 	defer cleanup()

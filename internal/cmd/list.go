@@ -38,6 +38,10 @@ type SandboxInfo struct {
 	// launch (allowed/blocked host ports and domains). Nil when the
 	// sandbox predates network policies.
 	NetworkPolicy *sandbox.NetworkPolicy `json:"network_policy,omitempty"`
+
+	// Template is the template layer applied at the last launch. Nil when the
+	// sandbox has no template.
+	Template *sandbox.TemplateInfo `json:"template,omitempty"`
 }
 
 func runList(cmd *cobra.Command, args []string) error {
@@ -74,6 +78,9 @@ func runList(cmd *cobra.Command, args []string) error {
 			if policy, err := sandbox.GetStoredNetworkPolicy(sb.Name); err == nil && policy != nil {
 				info.NetworkPolicy = policy
 			}
+			if tmpl, err := sandbox.GetStoredTemplate(sb.Name); err == nil && tmpl != nil {
+				info.Template = tmpl
+			}
 			clomaSandboxes = append(clomaSandboxes, info)
 		}
 	}
@@ -99,8 +106,8 @@ func outputText(sandboxes []SandboxInfo) error {
 	}
 
 	// Print header
-	fmt.Printf("%-50s %-12s %-10s %-20s %-28s %s\n", "NAME", "STATUS", "AGENT", "CREATED", "POLICY", "WORKSPACE")
-	fmt.Println(strings.Repeat("-", 140))
+	fmt.Printf("%-50s %-12s %-10s %-16s %-20s %-28s %s\n", "NAME", "STATUS", "AGENT", "TEMPLATE", "CREATED", "POLICY", "WORKSPACE")
+	fmt.Println(strings.Repeat("-", 156))
 
 	// Print sandboxes
 	for _, sb := range sandboxes {
@@ -112,11 +119,15 @@ func outputText(sandboxes []SandboxInfo) error {
 		if agent == "" {
 			agent = "-"
 		}
+		templateName := "-"
+		if sb.Template != nil && sb.Template.Name != "" {
+			templateName = sb.Template.Name
+		}
 		created := "-"
 		if !sb.Created.IsZero() {
 			created = sb.Created.Format("2006-01-02 15:04:05")
 		}
-		fmt.Printf("%-50s %-12s %-10s %-20s %-28s %s\n", sb.Name, sb.Status, agent, created, formatPolicy(sb.NetworkPolicy), workspace)
+		fmt.Printf("%-50s %-12s %-10s %-16s %-20s %-28s %s\n", sb.Name, sb.Status, agent, templateName, created, formatPolicy(sb.NetworkPolicy), workspace)
 	}
 
 	return nil

@@ -49,6 +49,38 @@ func TestFormatPolicy(t *testing.T) {
 	}
 }
 
+func TestSandboxInfoTemplateJSON(t *testing.T) {
+	info := SandboxInfo{
+		Name:   "cloma-demo",
+		Status: "running",
+		Template: &sandbox.TemplateInfo{
+			Name:   "my-claude",
+			Source: "/tmp/my-claude",
+			Hash:   "0123456789abcdef",
+		},
+	}
+
+	data, err := json.Marshal(info)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	got := string(data)
+	for _, want := range []string{`"template"`, `"name":"my-claude"`, `"hash":"0123456789abcdef"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("JSON = %s, missing %s", got, want)
+		}
+	}
+
+	// No template must omit the field entirely, matching network_policy.
+	data, err = json.Marshal(SandboxInfo{Name: "cloma-old", Status: "stopped"})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(data), `"template"`) {
+		t.Errorf("JSON = %s, template should be omitted when nil", data)
+	}
+}
+
 func TestSandboxInfoNetworkPolicyJSON(t *testing.T) {
 	// The menu bar app consumes `cloma list --json`; the network policy
 	// must round-trip under the expected keys.

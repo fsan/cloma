@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/fsan/cloma/internal/config"
 	"github.com/fsan/cloma/internal/ollama"
 	"github.com/fsan/cloma/internal/sandbox"
+	clomatemplate "github.com/fsan/cloma/internal/template"
 	"github.com/fsan/cloma/internal/workspace"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -26,6 +28,8 @@ var (
 	runTempfsSize    string
 	runTempfsMounted bool // set during run when --tempfs produced a real tmpfs mount
 	runInteractive   bool
+	runTemplate      string
+	runNoTemplate    bool
 )
 
 // runCmd represents the run command
@@ -38,8 +42,9 @@ This command will:
   1. Resolve the workspace path
   2. Check prerequisites (Ollama, model, sandbox CLI)
   3. Create the sandbox if needed
-  4. Configure network proxy for host access
-  5. Launch the agent interactively
+  4. Stage and apply the template layer, if one is configured
+  5. Configure network proxy for host access
+  6. Launch the agent interactively
 
 The sandbox is isolated from your host system but has access to the
 specified workspace directory and can connect to Ollama running on the host.`,
@@ -89,6 +94,13 @@ func addRunFlags(cmd *cobra.Command) {
 	// (workspace, Ollama port, model, agent) are prompted one at a time, then
 	// the optional ones. Flags already passed act as prompt defaults.
 	cmd.Flags().BoolVarP(&runInteractive, "interactive", "i", false, "Fill in options interactively: prompt for required parameters (workspace, port, model, agent), then optional ones")
+	// --template adds a user template layer. It is applied on top of the agent
+	// home on every launch, after the agent's generated configuration is
+	// written, so template files win. The spec is a registry name
+	// (~/.cloma/templates/<name>), a directory, or a .zip.
+	cmd.Flags().StringVarP(&runTemplate, "template", "t", "", "Template layer to apply: a name in ~/.cloma/templates, a directory, or a .zip")
+	// --no-template disables the template recorded on an existing sandbox.
+	cmd.Flags().BoolVar(&runNoTemplate, "no-template", false, "Do not apply a template, even if one was recorded for this sandbox")
 }
 
 func runRun(cmd *cobra.Command, args []string) error {
@@ -127,6 +139,25 @@ func runRun(cmd *cobra.Command, args []string) error {
 		agent = config.GetAgent()
 	}
 	agent = sandbox.NormalizeAgent(agent)
+
+	// Resolve an explicitly requested template early so a bad spec fails
+	// before any sandbox work. An existing sandbox's recorded template is
+	// carried forward later, once its name is known.
+	var tpl *clomatemplate.Template
+	if !runNoTemplate {
+		templateSpec := runTemplate
+		if templateSpec == "" {
+			templateSpec = config.GetTemplate()
+		}
+		if templateSpec != "" {
+			t, err := resolveTemplate(templateSpec, agent)
+			if err != nil {
+				return fmt.Errorf("--template: %w", err)
+			}
+			tpl = t
+			defer tpl.Cleanup()
+		}
+	}
 
 	// Validate user-supplied --env entries before doing any work so a
 	// malformed value fails fast instead of after sandbox provisioning.
@@ -205,6 +236,36 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Carry forward the template recorded for an existing sandbox when this
+	// run names none. Read it before Create: a workspace change makes Create
+	// rebuild the sandbox, which drops the recorded metadata.
+	if tpl == nil && !runNoTemplate && runTemplate == "" && config.GetTemplate() == "" {
+		if stored, err := sandbox.GetStoredTemplate(sandboxName); err == nil && stored != nil {
+			// Prefer the original source (which may be a directory or zip).
+			// Fall back to the registry name in case the source moved but the
+			// template was imported under the same name.
+			var lastErr error
+			for _, spec := range []string{stored.Source, stored.Name} {
+				if spec == "" {
+					continue
+				}
+				if t, err := resolveTemplate(spec, agent); err == nil {
+					tpl = t
+					defer tpl.Cleanup()
+					break
+				} else {
+					lastErr = err
+				}
+			}
+			if tpl == nil {
+				if lastErr == nil {
+					lastErr = clomatemplate.ErrNotFound
+				}
+				fmt.Fprintf(os.Stderr, "Warning: previously applied template %q is no longer available (%v); launching without it\n", stored.Name, lastErr)
+			}
+		}
+	}
+
 	// Display configuration
 	if verbose > 0 {
 		fmt.Println("=== Launching Agent in Sandbox ===")
@@ -225,6 +286,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Workspace: %s\n", resolvedWorkspace)
 	}
 	fmt.Printf("Sandbox: %s\n", sandboxName)
+	if tpl != nil {
+		fmt.Printf("Template: %s (%s)\n", tpl.Name, shortHash(tpl.Hash))
+	} else if runNoTemplate {
+		fmt.Printf("Template: none (--no-template)\n")
+	}
 	if runFlags != "" {
 		fmt.Printf("Flags: %s\n", runFlags)
 	}
@@ -268,6 +334,35 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	if err := sandboxClient.Create(sandboxName, resolvedWorkspace); err != nil {
 		return fmt.Errorf("failed to create sandbox: %w", err)
+	}
+
+	// Stage the template payload in the sandbox before launching. Staging
+	// uses exec, which also wakes a stopped sandbox; the launch exec would do
+	// that anyway. The payload is replaced on every run so edits to the
+	// template on the host take effect, and so template files keep winning
+	// over generated configuration.
+	if tpl != nil {
+		if err := sandbox.StageTemplate(sandboxName, tpl); err != nil {
+			return err
+		}
+		info := &sandbox.TemplateInfo{
+			Name:      tpl.Name,
+			Source:    tpl.Source,
+			Hash:      tpl.Hash,
+			AppliedAt: time.Now(),
+		}
+		if err := sandbox.StoreTemplate(sandboxName, info); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not record template: %v\n", err)
+		}
+	} else if stored, _ := sandbox.GetStoredTemplate(sandboxName); stored != nil {
+		// No template this launch: clear the record and the staged payload so
+		// a later launch cannot apply one the user did not ask for.
+		if err := sandbox.ClearStagedTemplate(sandboxName); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not clear staged template: %v\n", err)
+		}
+		if err := sandbox.StoreTemplate(sandboxName, nil); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: could not clear recorded template: %v\n", err)
+		}
 	}
 
 	// Check if sandbox is running
@@ -317,6 +412,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 		fmt.Sprintf("CLOMA_AGENT=%s", agent),
 		fmt.Sprintf("CLOMA_MODEL=%s", model),
 		fmt.Sprintf("CLOMA_OLLAMA_URL=%s", sandboxOllamaURL),
+	}
+	if tpl != nil {
+		// start-agent.sh overlays this staged payload onto $HOME immediately
+		// before starting the agent, after generated config is written.
+		envVars = append(envVars,
+			fmt.Sprintf("CLOMA_TEMPLATE_DIR=%s", sandbox.TemplateStageDir),
+			fmt.Sprintf("CLOMA_TEMPLATE_NAME=%s", tpl.Name),
+		)
 	}
 	// Claude Code also consumes the Anthropic-style variables directly; keep
 	// passing them so the default agent behaves exactly as before.
@@ -396,6 +499,28 @@ func isValidEnvAssignment(s string) bool {
 		return false
 	}
 	return true
+}
+
+// resolveTemplate resolves a template spec and checks that it supports the
+// selected agent. The caller owns the returned template and must call Cleanup.
+func resolveTemplate(spec, agent string) (*clomatemplate.Template, error) {
+	t, err := clomatemplate.Resolve(spec)
+	if err != nil {
+		return nil, err
+	}
+	if !t.SupportsAgent(agent) {
+		t.Cleanup()
+		return nil, fmt.Errorf("template %q only supports agents %s (requested %q)", t.Name, strings.Join(t.Agents, ", "), agent)
+	}
+	return t, nil
+}
+
+// shortHash renders a template hash for display.
+func shortHash(hash string) string {
+	if len(hash) > 12 {
+		return hash[:12]
+	}
+	return hash
 }
 
 func launchAgent(sandboxName, workspacePath string, envVars []string) error {
