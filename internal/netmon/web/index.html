@@ -283,14 +283,27 @@
             <section class="panel inspector-pane">
               <div class="panel-head">
                 <h2 id="inspector-detail-title">Packet details</h2>
-                <span id="inspector-detail-meta" class="panel-meta"></span>
+                <div class="panel-head-actions">
+                  <span id="inspector-detail-meta" class="panel-meta"></span>
+                  <button id="copy-details" class="icon-btn" type="button" title="Copy packet details" aria-label="Copy packet details" disabled>
+                    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6 2V1.5A1.5 1.5 0 0 1 7.5 0h1A1.5 1.5 0 0 1 10 1.5V2h2.5A1.5 1.5 0 0 1 14 3.5v10A1.5 1.5 0 0 1 12.5 15h-9A1.5 1.5 0 0 1 2 13.5v-10A1.5 1.5 0 0 1 3.5 2H6Zm1.5-1a.5.5 0 0 0-.5.5V2h2v-.5a.5.5 0 0 0-.5-.5h-1ZM3.5 3a.5.5 0 0 0-.5.5v10a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-10a.5.5 0 0 0-.5-.5h-9Z"/></svg>
+                  </button>
+                </div>
               </div>
               <div id="inspector-detail" class="inspector-detail"></div>
             </section>
             <section class="panel inspector-pane">
               <div class="panel-head">
                 <h2>Bytes</h2>
-                <span id="inspector-hex-meta" class="panel-meta"></span>
+                <div class="panel-head-actions">
+                  <span id="inspector-hex-meta" class="panel-meta"></span>
+                  <button id="copy-hex" class="icon-btn" type="button" title="Copy hex bytes" aria-label="Copy hex bytes" disabled>
+                    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6 2V1.5A1.5 1.5 0 0 1 7.5 0h1A1.5 1.5 0 0 1 10 1.5V2h2.5A1.5 1.5 0 0 1 14 3.5v10A1.5 1.5 0 0 1 12.5 15h-9A1.5 1.5 0 0 1 2 13.5v-10A1.5 1.5 0 0 1 3.5 2H6Zm1.5-1a.5.5 0 0 0-.5.5V2h2v-.5a.5.5 0 0 0-.5-.5h-1ZM3.5 3a.5.5 0 0 0-.5.5v10a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-10a.5.5 0 0 0-.5-.5h-9Z"/></svg>
+                  </button>
+                  <button id="copy-ascii" class="icon-btn" type="button" title="Copy decoded bytes (ASCII)" aria-label="Copy decoded bytes" disabled>
+                    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6 2V1.5A1.5 1.5 0 0 1 7.5 0h1A1.5 1.5 0 0 1 10 1.5V2h2.5A1.5 1.5 0 0 1 14 3.5v10A1.5 1.5 0 0 1 12.5 15h-9A1.5 1.5 0 0 1 2 13.5v-10A1.5 1.5 0 0 1 3.5 2H6Zm1.5-1a.5.5 0 0 0-.5.5V2h2v-.5a.5.5 0 0 0-.5-.5h-1ZM3.5 3a.5.5 0 0 0-.5.5v10a.5.5 0 0 0 .5.5h9a.5.5 0 0 0 .5-.5v-10a.5.5 0 0 0-.5-.5h-9Z"/></svg>
+                  </button>
+                </div>
               </div>
               <div id="inspector-hex" class="hex-dump" aria-label="Packet bytes"></div>
             </section>

@@ -420,6 +420,37 @@ a.btn { display: inline-block; }
   color: var(--text-secondary);
 }
 .panel-meta { font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.panel-head-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+
+.icon-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 25px;
+  height: 23px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) { color: var(--text); background: var(--surface-raised); }
+.icon-btn:focus-visible { outline: 2px solid var(--outbound); outline-offset: 1px; }
+.icon-btn:disabled { opacity: 0.4; cursor: default; }
+.icon-btn.is-copied {
+  color: var(--good);
+  border-color: rgba(10, 172, 35, 0.5);
+  background: rgba(10, 172, 35, 0.08);
+}
+.copy-source {
+  position: fixed;
+  top: -1000px;
+  left: -1000px;
+  opacity: 0;
+  pointer-events: none;
+}
 
 /* ---- Live log --------------------------------------------------------- */
 

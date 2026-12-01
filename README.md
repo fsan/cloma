@@ -560,7 +560,8 @@ completed capture) to open the Wireshark-style view. It has:
 - a packet list with a selected row and up/down keyboard navigation;
 - a collapsible protocol tree for the selected frame — Frame, Ethernet/SLL,
   VLAN, IPv4/IPv6, TCP/UDP/ICMP/ARP, HTTP, DNS and TLS fields;
-- a hex + ASCII dump. Clicking a field highlights its bytes in the dump.
+- a hex + ASCII dump. Clicking a field highlights its bytes in the dump;
+  copy buttons copy the raw hex, the decoded ASCII, or the whole protocol tree.
 
 Display filters support comparisons, `contains`, `matches` (regular
 expressions), parentheses, and `and` / `or` / `not`:

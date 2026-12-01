@@ -777,6 +777,14 @@
     els.inspectorDetail.appendChild(el('div', 'detail-empty', 'Select a packet to inspect its headers and bytes.'));
     els.inspectorHex.textContent = '';
     els.inspectorHexMeta.textContent = '';
+    setCopyButtons(false);
+  }
+
+  function setCopyButtons(enabled) {
+    if (!els.copyHex) return;
+    els.copyHex.disabled = !enabled;
+    els.copyAscii.disabled = !enabled;
+    els.copyDetails.disabled = !enabled;
   }
 
   function renderInspectorSelected(captures) {
@@ -917,6 +925,7 @@
       els.inspectorDetailMeta.textContent = '';
       els.inspectorHex.textContent = '';
       els.inspectorHexMeta.textContent = '';
+      setCopyButtons(false);
     }
   }
 
@@ -986,6 +995,8 @@
     });
 
     renderHexDump(detail);
+    setCopyButtons(!!detail.hex);
+    els.copyDetails.disabled = false;
   }
 
   function selectDetailField(button, field) {
@@ -1046,6 +1057,97 @@
       if (inside && !first) first = node;
     });
     if (first) first.scrollIntoView({ block: 'nearest' });
+  }
+
+  function copyText(text, button) {
+    if (!text) return;
+    var done = function () { flashCopied(button); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        fallbackCopy(text);
+        done();
+      });
+    } else {
+      fallbackCopy(text);
+      done();
+    }
+  }
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.className = 'copy-source';
+    area.value = text;
+    area.setAttribute('readonly', '');
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand('copy'); } catch (err) { /* clipboard unavailable */ }
+    document.body.removeChild(area);
+  }
+
+  function flashCopied(button) {
+    if (!button) return;
+    if (!button.dataset.originalTitle) {
+      button.dataset.originalTitle = button.getAttribute('title') || '';
+    }
+    button.classList.add('is-copied');
+    button.setAttribute('title', 'Copied');
+    window.setTimeout(function () {
+      button.classList.remove('is-copied');
+      button.setAttribute('title', button.dataset.originalTitle);
+    }, 1200);
+  }
+
+  function copyHexBytes() {
+    var detail = state.inspectorDetail;
+    if (!detail || !detail.hex) return;
+    copyText(detail.hex.toUpperCase(), els.copyHex);
+  }
+
+  function decodedBytesText() {
+    var detail = state.inspectorDetail;
+    if (!detail || !detail.hex) return '';
+    var hex = detail.hex;
+    var total = Math.floor(hex.length / 2);
+    var lines = [];
+    for (var start = 0; start < total; start += 16) {
+      var line = '';
+      for (var i = 0; i < 16 && start + i < total; i++) {
+        var value = parseInt(hex.substr((start + i) * 2, 2), 16);
+        line += value >= 0x20 && value < 0x7f ? String.fromCharCode(value) : '.';
+      }
+      lines.push(line);
+    }
+    return lines.join('\n');
+  }
+
+  function copyDecodedBytes() {
+    copyText(decodedBytesText(), els.copyAscii);
+  }
+
+  function packetDetailsText() {
+    var detail = state.inspectorDetail;
+    if (!detail) return '';
+    var packet = detail.packet || {};
+    var lines = [];
+    lines.push('Packet #' + (packet.index || '?') + '  ' + fmtPacketTime(packet.time) + '  ' +
+      (packet.length || 0) + ' bytes');
+    if (packet.src || packet.dst) {
+      lines.push(packetEndpoint(packet.src, packet.src_port) + ' -> ' +
+        packetEndpoint(packet.dst, packet.dst_port) + '  ' + (packet.protocol || '') +
+        '  ' + (packet.info || ''));
+    }
+    (detail.layers || []).forEach(function (layer) {
+      lines.push('');
+      lines.push(layer.name);
+      (layer.fields || []).forEach(function (field) {
+        lines.push('  ' + field.name + ': ' + field.value);
+      });
+    });
+    return lines.join('\n');
+  }
+
+  function copyPacketDetails() {
+    copyText(packetDetailsText(), els.copyDetails);
   }
 
   function showInspectorError(message) {
@@ -1368,6 +1470,9 @@
       inspectorDetail: document.getElementById('inspector-detail'),
       inspectorHex: document.getElementById('inspector-hex'),
       inspectorHexMeta: document.getElementById('inspector-hex-meta'),
+      copyHex: document.getElementById('copy-hex'),
+      copyAscii: document.getElementById('copy-ascii'),
+      copyDetails: document.getElementById('copy-details'),
       refresh: document.getElementById('refresh'),
       search: document.getElementById('search'),
       pause: document.getElementById('pause'),
@@ -1458,6 +1563,9 @@
     });
     els.inspectorApply.addEventListener('click', applyInspectorFilter);
     els.inspectorClear.addEventListener('click', clearInspectorFilter);
+    els.copyHex.addEventListener('click', copyHexBytes);
+    els.copyAscii.addEventListener('click', copyDecodedBytes);
+    els.copyDetails.addEventListener('click', copyPacketDetails);
     els.inspectorFilter.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') {
         event.preventDefault();
