@@ -644,6 +644,14 @@ write_openclaw_config() {
   # Override with --env 'OPENCLAW_WEB_SEARCH_PROVIDER=duckduckgo' for a keyless
   # provider that reaches the public internet directly from the sandbox.
   local web_search_provider="${OPENCLAW_WEB_SEARCH_PROVIDER:-ollama}"
+  # DuckDuckGo is a plugin provider, not built in. If provisioning could not
+  # install its plugin (network failure, unsupported OpenClaw version), fall
+  # back to the built-in Ollama provider so the config still validates and
+  # OpenClaw does not prompt to run `openclaw doctor` at startup.
+  if [ "${web_search_provider}" = "duckduckgo" ] && [ ! -d "${HOME}/.openclaw/extensions/duckduckgo" ]; then
+    log_warn "DuckDuckGo search plugin is not installed; using the Ollama web-search provider"
+    web_search_provider="ollama"
+  fi
 
   # Code mode (tools.codeMode) hides the full tool catalog behind a QuickJS JS
   # sandbox: the agent only gets a JS `exec` + `wait` and must drive the real
@@ -704,11 +712,22 @@ write_openclaw_config() {
     log_warn "No Chromium found; browser tool will try to auto-install on first use (slow) or fail"
   fi
 
+  # OpenClaw treats a config with no agent roster as a fresh install and runs
+  # its interactive onboarding ("What should we call your first agent?"),
+  # whose setup subcommand can fail in the sandbox. Declare a default `main`
+  # agent (and its workspace, where the template's AGENTS.md/SOUL.md live) so
+  # a configured install opens the TUI directly.
+  mkdir -p "${HOME}/.openclaw/workspace"
+
   cat > "${config_file}" <<EOF
 {
   "agents": {
     "defaults": {
-      "model": { "primary": "ollama/${CLOMA_MODEL}" }
+      "model": { "primary": "ollama/${CLOMA_MODEL}" },
+      "workspace": "${HOME}/.openclaw/workspace"
+    },
+    "entries": {
+      "main": {}
     }
   },
   "models": {
@@ -748,7 +767,7 @@ write_openclaw_config() {
     "exec": {
       "mode": "full",
       "host": "gateway",
-      "timeoutSec": 1800,
+      "timeoutSeconds": 1800,
       "notifyOnExit": true,
       "commandHighlighting": true,
       "applyPatch": { "enabled": true }
@@ -874,17 +893,20 @@ launch_openclaw() {
     fi
   fi
 
-  # Otherwise bare `openclaw` opens the agent TUI against the configured
-  # provider. Start a loopback Gateway first so the TUI connects to it and
+  # Use `openclaw tui`, not bare `openclaw`. Bare `openclaw` routes through the
+  # setup agent when the install's setup state is incomplete, which can fail in
+  # the sandbox ("What should we call your first agent?" -> "The CLI command
+  # failed"). `openclaw tui` opens the agent TUI directly and never starts the
+  # setup agent. Start a loopback Gateway first so the TUI connects to it and
   # web search/fetch (gateway tools) are available; without a Gateway the TUI
   # runs in local-embedded mode with no web tools.
   start_openclaw_gateway
 
   log_info "Launching OpenClaw with model: ollama (${CLOMA_MODEL})"
   if [ -n "${CLOMA_FLAGS}" ]; then
-    exec_agent openclaw ${CLOMA_FLAGS}
+    exec_agent openclaw tui ${CLOMA_FLAGS}
   else
-    exec_agent openclaw
+    exec_agent openclaw tui
   fi
 }
 

@@ -179,8 +179,8 @@ apt_get() {
 # its own apt-get update, which races the base image's boot-time apt process
 # and can leave the package lists empty ("Unable to locate package nodejs").
 # The tarball avoids apt entirely and is fast enough for provisioning.
-install_node_22() {
-	local version="${CLOMA_NODE22_VERSION:-22.19.0}"
+install_node() {
+	local version="${CLOMA_NODE_VERSION:-24.23.0}"
 	local arch dir tarball tmp
 	case "$(uname -m)" in
 		aarch64|arm64) arch=arm64 ;;
@@ -208,8 +208,9 @@ install_node_22() {
 	node --version
 }
 
-# ensure_node_min installs Node.js 22.19+ (the version Pi and dsh require)
-# when it is missing or too old.
+# ensure_node_min installs a current Node.js when it is missing or too old.
+# The tarball version (24.23.0) satisfies Pi (>=22.19), dsh (>=24.9), and
+# OpenClaw (>=24.16 <25 || >=26.1).
 ensure_node_min() {
 	local want_major="$1" want_minor="$2" major minor
 	if command -v node >/dev/null 2>&1; then
@@ -219,7 +220,7 @@ ensure_node_min() {
 			return 0
 		fi
 	fi
-	install_node_22
+	install_node
 }
 
 # Install dependencies if needed
@@ -252,13 +253,59 @@ case "$CLOMA_AGENT" in
     fi
     ;;
   openclaw)
-    # OpenClaw is a Node.js application and requires Node.js 22+. Install it
+    # OpenClaw 2026.11+ requires Node.js >=24.16 <25 (or >=26.1). Install it
     # from the official tarball when the base image's Node is missing or too
     # old. The agent's start script also relies on python3 for the Ollama
     # relay (shared with kimi), so ensure it is present too.
-    ensure_node_min 22 0
+    ensure_node_min 24 16
     if ! command -v openclaw >/dev/null 2>&1; then
       curl -fsSL https://openclaw.ai/install.sh | bash
+    fi
+    # DuckDuckGo web search is a plugin provider, not built in. Install it now
+    # (best effort) so a launch with OPENCLAW_WEB_SEARCH_PROVIDER=duckduckgo
+    # generates a config that validates; otherwise OpenClaw refuses the config
+    # and prompts to run 'openclaw doctor'. The plugin installer validates the
+    # config first, so write a minimal valid one; start-agent.sh replaces it
+    # at launch. If this fails, the launch falls back to the Ollama provider.
+    openclaw_bin="$(command -v openclaw 2>/dev/null || true)"
+    if [ -z "${openclaw_bin}" ]; then
+      for candidate in /usr/local/bin/openclaw "${HOME}/.local/bin/openclaw" /home/agent/.local/bin/openclaw; do
+        if [ -x "${candidate}" ]; then
+          openclaw_bin="${candidate}"
+          break
+        fi
+      done
+    fi
+    if [ -n "${openclaw_bin}" ] && id agent >/dev/null 2>&1; then
+      agent_home=/home/agent
+      install -d -m 0755 "${agent_home}/.openclaw"
+      cat > "${agent_home}/.openclaw/openclaw.json" <<'OCMIN'
+{
+  "agents": {
+    "defaults": { "model": { "primary": "ollama/dummy" } },
+    "entries": { "main": {} }
+  },
+  "models": {
+    "providers": {
+      "ollama": {
+        "baseUrl": "http://127.0.0.1:18999",
+        "apiKey": "ollama",
+        "api": "ollama",
+        "models": [ { "id": "dummy", "name": "Dummy" } ]
+      }
+    }
+  },
+  "tools": { "web": { "search": { "enabled": true, "provider": "ollama" } } }
+}
+OCMIN
+      oc_version="$("${openclaw_bin}" --version 2>/dev/null | awk 'NR==1 {print $2}')"
+      plugin_spec="@openclaw/duckduckgo-plugin"
+      [ -n "${oc_version}" ] && plugin_spec="${plugin_spec}@${oc_version}"
+      if ! HOME="${agent_home}" OPENCLAW_STATE_DIR="${agent_home}/.openclaw" \
+           "${openclaw_bin}" plugins install "${plugin_spec}" >/dev/null 2>&1; then
+        echo "Warning: could not install the DuckDuckGo web-search plugin; web search will fall back to the Ollama provider" >&2
+      fi
+      rm -f "${agent_home}/.openclaw/openclaw.json"
     fi
     if ! command -v python3 >/dev/null 2>&1; then
       apt_get update
@@ -330,14 +377,13 @@ case "$CLOMA_AGENT" in
     ;;
   dsh)
     # DeepSeek Harness (dsh) is a Node.js application (npm package
-    # @deepseek-ai/dsh) requiring Node.js ^22.19 || >=24. The base sandbox
-    # image does not guarantee a new-enough Node, so install Node 22.19 from
-    # the official tarball when missing or too old before installing dsh
-    # globally with npm. The agent's start script runs the shared python3
-    # Ollama relay (same as kimi/openclaw/junie/pi) to bridge dsh's Node fetch
-    # to the host Ollama through cloma's non-tunneling proxy, so ensure python3
-    # is present too.
-    ensure_node_min 22 19
+    # @deepseek-ai/dsh) requiring Node.js >=24.9. Install Node from the
+    # official tarball when missing or too old before installing dsh globally
+    # with npm. The agent's start script runs the shared python3 Ollama relay
+    # (same as kimi/openclaw/junie/pi) to bridge dsh's Node fetch to the host
+    # Ollama through cloma's non-tunneling proxy, so ensure python3 is present
+    # too.
+    ensure_node_min 24 9
     if ! command -v dsh >/dev/null 2>&1; then
       # The proxy can take a moment to accept connections right after the
       # sandbox boots; retry so a transient ECONNREFUSED does not fail
