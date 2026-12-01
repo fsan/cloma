@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -485,21 +486,33 @@ func valueEqual(v fieldValue, lit filterLiteral) bool {
 	case fieldString:
 		return v.str == lit.raw
 	case fieldIP:
-		if v.ip == nil {
-			return false
-		}
-		if lit.isCIDR {
-			return lit.network.Contains(v.ip)
-		}
-		if lit.isIP {
-			return v.ip.Equal(lit.ip)
-		}
-		return v.ip.String() == lit.raw
+		return ipMatchesLiteral(v.ip, lit)
 	case fieldBytes:
 		return string(v.data) == lit.raw
 	default:
 		return false
 	}
+}
+
+// ipMatchesLiteral compares an IP against an exact address, a CIDR block, or
+// an address pattern with octet wildcards (for example 172.17.0.*).
+func ipMatchesLiteral(ip net.IP, lit filterLiteral) bool {
+	if ip == nil {
+		return false
+	}
+	if lit.isCIDR {
+		return lit.network.Contains(ip)
+	}
+	if lit.isIP {
+		return ip.Equal(lit.ip)
+	}
+	if strings.ContainsAny(lit.raw, "*?") {
+		if match, err := path.Match(lit.raw, ip.String()); err == nil {
+			return match
+		}
+		return false
+	}
+	return ip.String() == lit.raw
 }
 
 func valueCompare(v fieldValue, lit filterLiteral, op string) bool {

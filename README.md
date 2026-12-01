@@ -569,6 +569,7 @@ expressions), parentheses, and `and` / `or` / `not`:
 ```text
 tcp.port == 443
 ip.addr == 10.0.0.0/8
+ip.addr != 172.17.0.*
 http.request.method == "GET" and http.host contains "example"
 dns.qry.name contains "example.com"
 tls.handshake.extensions_server_name contains "example"
@@ -582,7 +583,8 @@ Useful fields include `ip.src`/`ip.dst`/`ip.addr`, `ipv6.*`, `tcp.port` /
 `dns.qry.name` / `dns.a` / `dns.cname`, and
 `tls.handshake.extensions_server_name`. Bare protocol names (`tcp`, `udp`,
 `http`, `dns`, `tls`, `arp`, `ip`, `ipv6`, `icmp`, `icmpv6`) test for a layer;
-`tcp contains "GET"` searches the TCP payload.
+`tcp contains "GET"` searches the TCP payload. IP fields accept CIDR blocks
+(`ip.addr != 172.17.0.0/24`) and octet wildcards (`ip.addr != 172.17.0.*`).
 
 Captures are stored under `~/.cloma/net/captures` (override with
 `CLOMA_NET_CAPTURE_DIR`, or set `CLOMA_STATE_DIR` for the whole state tree) as
