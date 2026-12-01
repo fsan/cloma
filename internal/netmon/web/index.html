@@ -17,6 +17,10 @@
       <span class="brand-sub">network inspector</span>
     </div>
     <div class="topbar-right">
+      <div class="view-switch" role="group" aria-label="View">
+        <button id="view-overview" class="view-btn" type="button" aria-pressed="true">Overview</button>
+        <button id="view-inspector" class="view-btn" type="button" aria-pressed="false">Packet inspector</button>
+      </div>
       <span id="conn-state" class="conn conn-connecting" role="status">
         <span class="conn-dot" aria-hidden="true"></span><span id="conn-label">connecting</span>
       </span>
@@ -39,6 +43,7 @@
     </aside>
 
     <main class="content">
+      <div id="overview-view">
       <section class="kpis" aria-label="Network summary">
         <div class="stat">
           <div class="stat-label">Connections</div>
@@ -218,6 +223,86 @@
             </div>
           </div>
         </section>
+      </section>
+      </div>
+
+      <section id="inspector-view" class="inspector hidden" aria-label="Packet inspector">
+        <div class="inspector-head">
+          <div>
+            <h1 class="inspector-title">Packet inspector</h1>
+            <div id="inspector-meta" class="inspector-meta">Select a capture</div>
+          </div>
+          <div class="inspector-head-actions">
+            <a id="inspector-download" class="btn hidden" href="#" download>Download pcap</a>
+            <button id="inspector-captures" class="btn" type="button">Captures</button>
+            <button id="inspector-back" class="btn" type="button">Back to overview</button>
+          </div>
+        </div>
+
+        <div class="inspector-toolbar">
+          <label class="inspector-field inspector-field-capture">
+            <span class="capture-label">Capture</span>
+            <select id="inspector-capture"></select>
+          </label>
+          <label class="inspector-field inspector-field-filter">
+            <span class="capture-label">Display filter</span>
+            <input id="inspector-filter" placeholder='e.g. tcp.port == 443 and ip.addr == 10.0.0.1' autocomplete="off" spellcheck="false">
+          </label>
+          <button id="inspector-apply" class="btn btn-accent" type="button">Apply</button>
+          <button id="inspector-clear" class="btn" type="button">Clear</button>
+          <span id="inspector-count" class="inspector-count"></span>
+        </div>
+        <div id="inspector-filter-error" class="filter-error hidden" role="alert"></div>
+
+        <div class="inspector-body">
+          <section class="panel inspector-pane">
+            <div class="panel-head">
+              <h2>Packets</h2>
+              <span id="inspector-list-meta" class="panel-meta"></span>
+            </div>
+            <div id="inspector-list-wrap" class="table-wrap inspector-list-wrap" tabindex="0">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col" class="num">#</th>
+                    <th scope="col">Time</th>
+                    <th scope="col">Source</th>
+                    <th scope="col">Destination</th>
+                    <th scope="col">Protocol</th>
+                    <th scope="col" class="num">Length</th>
+                    <th scope="col">Info</th>
+                  </tr>
+                </thead>
+                <tbody id="inspector-packets-body"></tbody>
+              </table>
+              <div id="inspector-empty" class="empty hidden">No capture selected or no matching packets.</div>
+            </div>
+          </section>
+
+          <div class="inspector-detail-grid">
+            <section class="panel inspector-pane">
+              <div class="panel-head">
+                <h2 id="inspector-detail-title">Packet details</h2>
+                <span id="inspector-detail-meta" class="panel-meta"></span>
+              </div>
+              <div id="inspector-detail" class="inspector-detail"></div>
+            </section>
+            <section class="panel inspector-pane">
+              <div class="panel-head">
+                <h2>Bytes</h2>
+                <span id="inspector-hex-meta" class="panel-meta"></span>
+              </div>
+              <div id="inspector-hex" class="hex-dump" aria-label="Packet bytes"></div>
+            </section>
+          </div>
+        </div>
+
+        <div class="inspector-help">
+          Filter examples: <code>tcp.port == 443</code> · <code>ip.addr == 10.0.0.0/8</code> ·
+          <code>http.request.method == "GET"</code> · <code>dns.qry.name contains "example"</code> ·
+          <code>tls.handshake.extensions_server_name contains "example"</code> ·
+          <code>tcp.flags.syn == 1</code> · <code>frame.len &gt; 100</code> · <code>not arp</code>
+        </div>
       </section>
     </main>
   </div>

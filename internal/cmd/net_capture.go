@@ -20,13 +20,14 @@ import (
 )
 
 var (
-	captureFilter    string
-	captureInterface string
-	captureSnaplen   int
-	captureAll       bool
-	captureLimit     int
-	captureOutput    string
-	captureForce     bool
+	captureFilter        string
+	captureInterface     string
+	captureSnaplen       int
+	captureAll           bool
+	captureLimit         int
+	captureDisplayFilter string
+	captureOutput        string
+	captureForce         bool
 )
 
 var netCaptureCmd = &cobra.Command{
@@ -98,11 +99,16 @@ var netCapturePacketsCmd = &cobra.Command{
 	Short:         "Show a decoded packet list",
 	Long: `Decode up to --limit packet summaries from a stopped capture.
 
+--filter applies a Wireshark-style display filter over the whole capture, for
+example 'tcp.port == 443', 'ip.addr == 10.0.0.0/8',
+'http.request.method == "GET"' or 'dns.qry.name contains "example.com"'.
+
 This is a lightweight Wireshark-style list (time, endpoints, protocol, length,
-info). For full dissection or stream following, download the pcap and open it
-in Wireshark.`,
+info). For the protocol tree and hex bytes use the web inspector; for full
+dissection or stream following, download the pcap and open it in Wireshark.`,
 	Example: `  cloma net capture packets cap-1700000000-aa11bb22
-  cloma net capture packets cap-1700000000-aa11bb22 --limit 1000`,
+  cloma net capture packets cap-1700000000-aa11bb22 --limit 1000
+  cloma net capture packets cap-1700000000-aa11bb22 --filter 'tcp.port == 443'`,
 	Args: cobra.ExactArgs(1),
 	RunE: runCapturePackets,
 }
@@ -142,6 +148,7 @@ func init() {
 	netCaptureStopCmd.Flags().BoolVar(&captureAll, "all", false, "Stop every running capture")
 
 	netCapturePacketsCmd.Flags().IntVar(&captureLimit, "limit", 500, "Maximum packets to decode (max 5000)")
+	netCapturePacketsCmd.Flags().StringVar(&captureDisplayFilter, "filter", "", "Wireshark display filter (e.g. 'tcp.port == 443 and ip.addr == 10.0.0.1')")
 	netCaptureDownloadCmd.Flags().StringVarP(&captureOutput, "output", "o", "", "Output file (default <id>.pcap)")
 	netCaptureDownloadCmd.Flags().BoolVar(&captureForce, "force", false, "Overwrite an existing output file")
 }
@@ -318,7 +325,7 @@ func runCaptureList(cmd *cobra.Command, args []string) error {
 
 func runCapturePackets(cmd *cobra.Command, args []string) error {
 	id := args[0]
-	packets, err := captureManager().Packets(id, captureLimit)
+	packets, err := captureManager().Packets(id, captureLimit, captureDisplayFilter)
 	if err != nil {
 		if errors.Is(err, netmon.ErrCaptureRunning) {
 			return fmt.Errorf("capture %s is still running; stop it first with `cloma net capture stop %s`", id, id)
@@ -331,9 +338,15 @@ func runCapturePackets(cmd *cobra.Command, args []string) error {
 		return encoder.Encode(packets)
 	}
 
-	fmt.Printf("Capture %s (%s, %s): %d packet(s), showing %d\n\n",
-		packets.Capture.ID, packets.Capture.Sandbox, packets.Capture.Status,
-		packets.Total, len(packets.Packets))
+	if packets.Filter != "" {
+		fmt.Printf("Capture %s (%s, %s): %d packet(s), %d matched filter %q, showing %d\n\n",
+			packets.Capture.ID, packets.Capture.Sandbox, packets.Capture.Status,
+			packets.Total, packets.Matched, packets.Filter, len(packets.Packets))
+	} else {
+		fmt.Printf("Capture %s (%s, %s): %d packet(s), showing %d\n\n",
+			packets.Capture.ID, packets.Capture.Sandbox, packets.Capture.Status,
+			packets.Total, len(packets.Packets))
+	}
 	if len(packets.Packets) == 0 {
 		fmt.Println("No packets in this capture.")
 		return nil

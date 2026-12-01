@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -161,11 +160,7 @@ func scanPcap(path string, limit int) ([]Packet, int64, error) {
 				}
 				return packets, count, err
 			}
-			packet := decodePacket(info.linkType, data)
-			packet.Index = int(count)
-			packet.Time = rec.timestamp(info.nano)
-			packet.Length = int(rec.origLen)
-			packet.Captured = int(rec.inclLen)
+			packet := decodePacketSummary(info.linkType, data, int(count), rec.timestamp(info.nano), int(rec.origLen))
 			packets = append(packets, packet)
 			continue
 		}
@@ -180,6 +175,107 @@ func scanPcap(path string, limit int) ([]Packet, int64, error) {
 	return packets, count, nil
 }
 
+// ErrPacketNotFound is returned when a requested frame number does not exist.
+var ErrPacketNotFound = errors.New("packet not found in capture")
+
+// DecodePcapPacket returns the full decoded detail for one 1-based frame
+// number, including the protocol tree and hex dump.
+func DecodePcapPacket(path string, number int) (*PacketDetail, error) {
+	if number < 1 {
+		return nil, fmt.Errorf("packet number must be 1 or greater")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := readPcapHeader(f)
+	if err != nil {
+		return nil, err
+	}
+	var count int64
+	for {
+		rec, err := readPcapRecordHeader(f, info.order)
+		if errors.Is(err, io.EOF) || errors.Is(err, errTruncatedPcap) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if rec.inclLen > maxPcapRecordSize {
+			return nil, fmt.Errorf("pcap record %d is too large (%d bytes)", count+1, rec.inclLen)
+		}
+		count++
+		if count == int64(number) {
+			data := make([]byte, rec.inclLen)
+			if _, err := io.ReadFull(f, data); err != nil {
+				return nil, fmt.Errorf("failed to read packet %d: %w", number, err)
+			}
+			detail := decodePacketDetail(info.linkType, data, number, rec.timestamp(info.nano), int(rec.origLen))
+			return &detail, nil
+		}
+		if _, err := io.CopyN(io.Discard, f, int64(rec.inclLen)); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+	return nil, ErrPacketNotFound
+}
+
+// ScanPcapFiltered decodes every packet in a capture, applies a display filter
+// and returns up to limit matching summaries. It also reports the total frame
+// count and the number of matching frames.
+func ScanPcapFiltered(path string, filter *DisplayFilter, limit int) ([]Packet, int64, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer f.Close()
+
+	info, err := readPcapHeader(f)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	packets := make([]Packet, 0, minInt(limit, 64))
+	var total, matched int64
+
+	for {
+		rec, err := readPcapRecordHeader(f, info.order)
+		if errors.Is(err, io.EOF) || errors.Is(err, errTruncatedPcap) {
+			break
+		}
+		if err != nil {
+			return packets, total, matched, err
+		}
+		if rec.inclLen > maxPcapRecordSize {
+			return packets, total, matched, fmt.Errorf("pcap record %d is too large (%d bytes)", total+1, rec.inclLen)
+		}
+		data := make([]byte, rec.inclLen)
+		if _, err := io.ReadFull(f, data); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			return packets, total, matched, err
+		}
+		total++
+		detail := decodePacketInternal(info.linkType, data, int(total), rec.timestamp(info.nano), int(rec.origLen), false)
+		if filter != nil && !filter.Match(detail.Fields) {
+			continue
+		}
+		matched++
+		if len(packets) < limit {
+			packets = append(packets, detail.Packet)
+		}
+	}
+	return packets, total, matched, nil
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a
@@ -189,220 +285,7 @@ func minInt(a, b int) int {
 
 // decodePacket decodes one link-layer frame into a packet summary.
 func decodePacket(linkType uint32, data []byte) Packet {
-	switch linkType {
-	case 1: // DLT_EN10MB
-		return decodeEthernet(data)
-	case 113: // DLT_LINUX_SLL
-		if len(data) < 16 {
-			return Packet{Protocol: "SLL", Info: "truncated"}
-		}
-		proto := binary.BigEndian.Uint16(data[14:16])
-		return decodeEtherType(proto, data[16:])
-	case 276: // DLT_LINUX_SLL2
-		if len(data) < 20 {
-			return Packet{Protocol: "SLL2", Info: "truncated"}
-		}
-		proto := binary.BigEndian.Uint16(data[0:2])
-		return decodeEtherType(proto, data[20:])
-	case 0, 108: // DLT_NULL / DLT_LOOP
-		return decodeNullLoopback(data)
-	case 101, 12: // DLT_RAW
-		return decodeRawIP(data)
-	default:
-		return Packet{Protocol: "OTHER", Info: fmt.Sprintf("link type %d", linkType)}
-	}
-}
-
-func decodeEthernet(data []byte) Packet {
-	if len(data) < 14 {
-		return Packet{Protocol: "Ethernet", Info: "truncated"}
-	}
-	offset := 12
-	for i := 0; i < 4; i++ {
-		if offset+2 > len(data) {
-			return Packet{Protocol: "Ethernet", Info: "truncated"}
-		}
-		etherType := binary.BigEndian.Uint16(data[offset : offset+2])
-		if etherType == 0x8100 || etherType == 0x88a8 || etherType == 0x9100 {
-			offset += 4
-			continue
-		}
-		return decodeEtherType(etherType, data[offset+2:])
-	}
-	return Packet{Protocol: "Ethernet", Info: "too many VLAN tags"}
-}
-
-func decodeEtherType(etherType uint16, payload []byte) Packet {
-	switch etherType {
-	case 0x0800:
-		return decodeIPv4(payload)
-	case 0x86dd:
-		return decodeIPv6(payload)
-	case 0x0806:
-		return decodeARP(payload)
-	default:
-		return Packet{Protocol: fmt.Sprintf("ETH-0x%04x", etherType)}
-	}
-}
-
-func decodeNullLoopback(data []byte) Packet {
-	if len(data) < 4 {
-		return Packet{Protocol: "LOOP", Info: "truncated"}
-	}
-	// The family is written in host byte order; accept either endianness.
-	familyLE := binary.LittleEndian.Uint32(data[:4])
-	familyBE := binary.BigEndian.Uint32(data[:4])
-	switch {
-	case familyLE == 2 || familyBE == 2:
-		return decodeIPv4(data[4:])
-	case familyLE == 10 || familyBE == 10 || familyLE == 24 || familyBE == 24 ||
-		familyLE == 28 || familyBE == 28 || familyLE == 30 || familyBE == 30:
-		return decodeIPv6(data[4:])
-	default:
-		return Packet{Protocol: "LOOP", Info: fmt.Sprintf("family %d", familyLE)}
-	}
-}
-
-func decodeRawIP(data []byte) Packet {
-	if len(data) == 0 {
-		return Packet{Protocol: "RAW", Info: "truncated"}
-	}
-	switch data[0] >> 4 {
-	case 4:
-		return decodeIPv4(data)
-	case 6:
-		return decodeIPv6(data)
-	default:
-		return Packet{Protocol: "RAW"}
-	}
-}
-
-func decodeIPv4(data []byte) Packet {
-	if len(data) < 20 {
-		return Packet{Protocol: "IPv4", Info: "truncated"}
-	}
-	ihl := int(data[0]&0x0f) * 4
-	if data[0]>>4 != 4 || ihl < 20 || len(data) < ihl {
-		return Packet{Protocol: "IPv4", Info: "bad header"}
-	}
-
-	frag := binary.BigEndian.Uint16(data[6:8])
-	packet := Packet{
-		Protocol: "IPv4",
-		Src:      net.IP(data[12:16]).String(),
-		Dst:      net.IP(data[16:20]).String(),
-	}
-	if frag&0x1fff != 0 {
-		packet.Info = "fragment"
-		return packet
-	}
-
-	switch data[9] {
-	case 1:
-		return decodeICMP(packet, data[ihl:])
-	case 6:
-		return decodeTCP(packet, data[ihl:])
-	case 17:
-		return decodeUDP(packet, data[ihl:])
-	default:
-		packet.Info = fmt.Sprintf("ip-proto-%d", data[9])
-		return packet
-	}
-}
-
-func decodeIPv6(data []byte) Packet {
-	if len(data) < 40 {
-		return Packet{Protocol: "IPv6", Info: "truncated"}
-	}
-	packet := Packet{
-		Protocol: "IPv6",
-		Src:      net.IP(data[8:24]).String(),
-		Dst:      net.IP(data[24:40]).String(),
-	}
-	next := data[6]
-	payload := data[40:]
-
-	// Skip common extension headers. Each iteration consumes one header with
-	// a bounded loop so malformed input cannot run away.
-	for i := 0; i < 8; i++ {
-		switch next {
-		case 0, 43, 60: // hop-by-hop, routing, destination options
-			if len(payload) < 8 {
-				packet.Info = "truncated extension header"
-				return packet
-			}
-			next = payload[0]
-			length := (int(payload[1]) + 1) * 8
-			if length > len(payload) {
-				packet.Info = "truncated extension header"
-				return packet
-			}
-			payload = payload[length:]
-		case 44: // fragment
-			if len(payload) < 8 {
-				packet.Info = "truncated fragment header"
-				return packet
-			}
-			next = payload[0]
-			payload = payload[8:]
-		case 51: // authentication header
-			if len(payload) < 8 {
-				packet.Info = "truncated authentication header"
-				return packet
-			}
-			next = payload[0]
-			length := (int(payload[1]) + 2) * 4
-			if length > len(payload) {
-				packet.Info = "truncated authentication header"
-				return packet
-			}
-			payload = payload[length:]
-		default:
-			goto transport
-		}
-	}
-
-transport:
-	switch next {
-	case 6:
-		return decodeTCP(packet, payload)
-	case 17:
-		return decodeUDP(packet, payload)
-	case 58:
-		return decodeICMPv6(packet, payload)
-	default:
-		packet.Info = fmt.Sprintf("next-header-%d", next)
-		return packet
-	}
-}
-
-func decodeTCP(packet Packet, data []byte) Packet {
-	packet.Protocol = "TCP"
-	if len(data) < 20 {
-		packet.Info = "truncated TCP"
-		return packet
-	}
-	packet.SrcPort = int(binary.BigEndian.Uint16(data[0:2]))
-	packet.DstPort = int(binary.BigEndian.Uint16(data[2:4]))
-	seq := binary.BigEndian.Uint32(data[4:8])
-	ack := binary.BigEndian.Uint32(data[8:12])
-	flags := data[13]
-	window := binary.BigEndian.Uint16(data[14:16])
-	headerLen := int(data[12]>>4) * 4
-	if headerLen < 20 || headerLen > len(data) {
-		headerLen = 20
-	}
-
-	info := "Flags [" + tcpFlags(flags) + "]"
-	if flags&0x02 != 0 { // SYN
-		info += fmt.Sprintf(" Seq=%d", seq)
-	}
-	if flags&0x10 != 0 { // ACK
-		info += fmt.Sprintf(" Ack=%d", ack)
-	}
-	info += fmt.Sprintf(" Win=%d Len=%d", window, len(data)-headerLen)
-	packet.Info = info
-	return packet
+	return decodePacketSummary(linkType, data, 0, time.Time{}, len(data))
 }
 
 func tcpFlags(flags byte) string {
@@ -421,57 +304,4 @@ func tcpFlags(flags byte) string {
 	appendFlag(0x40, 'E')
 	appendFlag(0x80, 'C')
 	return b.String()
-}
-
-func decodeUDP(packet Packet, data []byte) Packet {
-	packet.Protocol = "UDP"
-	if len(data) < 8 {
-		packet.Info = "truncated UDP"
-		return packet
-	}
-	packet.SrcPort = int(binary.BigEndian.Uint16(data[0:2]))
-	packet.DstPort = int(binary.BigEndian.Uint16(data[2:4]))
-	packet.Info = fmt.Sprintf("Len=%d", binary.BigEndian.Uint16(data[4:6]))
-	return packet
-}
-
-func decodeICMP(packet Packet, data []byte) Packet {
-	packet.Protocol = "ICMP"
-	if len(data) < 4 {
-		packet.Info = "truncated ICMP"
-		return packet
-	}
-	packet.Info = fmt.Sprintf("Type=%d Code=%d", data[0], data[1])
-	return packet
-}
-
-func decodeICMPv6(packet Packet, data []byte) Packet {
-	packet.Protocol = "ICMPv6"
-	if len(data) < 4 {
-		packet.Info = "truncated ICMPv6"
-		return packet
-	}
-	packet.Info = fmt.Sprintf("Type=%d Code=%d", data[0], data[1])
-	return packet
-}
-
-func decodeARP(data []byte) Packet {
-	packet := Packet{Protocol: "ARP"}
-	if len(data) < 28 {
-		packet.Info = "truncated ARP"
-		return packet
-	}
-	op := binary.BigEndian.Uint16(data[6:8])
-	senderIP := net.IP(data[14:18]).String()
-	targetIP := net.IP(data[24:28]).String()
-	packet.Src, packet.Dst = senderIP, targetIP
-	switch op {
-	case 1:
-		packet.Info = fmt.Sprintf("who-has %s", targetIP)
-	case 2:
-		packet.Info = fmt.Sprintf("%s is-at", senderIP)
-	default:
-		packet.Info = fmt.Sprintf("op=%d", op)
-	}
-	return packet
 }

@@ -69,6 +69,8 @@ type CapturePackets struct {
 	Capture Capture  `json:"capture"`
 	Packets []Packet `json:"packets"`
 	Total   int64    `json:"total"`
+	Matched int64    `json:"matched"`
+	Filter  string   `json:"filter,omitempty"`
 }
 
 // Errors returned by the capture manager.
@@ -553,8 +555,9 @@ func (m *CaptureManager) PcapPath(id string) (string, error) {
 	return path, nil
 }
 
-// Packets decodes up to limit packet summaries from a completed capture.
-func (m *CaptureManager) Packets(id string, limit int) (*CapturePackets, error) {
+// Packets decodes up to limit packet summaries from a completed capture,
+// optionally applying a Wireshark-style display filter.
+func (m *CaptureManager) Packets(id string, limit int, displayFilter string) (*CapturePackets, error) {
 	capture, err := m.Get(id)
 	if err != nil {
 		return nil, err
@@ -572,15 +575,51 @@ func (m *CaptureManager) Packets(id string, limit int) (*CapturePackets, error) 
 	if limit > 5000 {
 		limit = 5000
 	}
-	packets, err := DecodePcap(path, limit)
+
+	displayFilter = strings.TrimSpace(displayFilter)
+	if displayFilter == "" {
+		packets, err := DecodePcap(path, limit)
+		if err != nil {
+			return nil, err
+		}
+		total := capture.Packets
+		if total < int64(len(packets)) {
+			total = int64(len(packets))
+		}
+		return &CapturePackets{Capture: *capture, Packets: packets, Total: total, Matched: total}, nil
+	}
+
+	filter, err := ParseDisplayFilter(displayFilter)
 	if err != nil {
 		return nil, err
 	}
-	total := capture.Packets
-	if total < int64(len(packets)) {
-		total = int64(len(packets))
+	packets, total, matched, err := ScanPcapFiltered(path, filter, limit)
+	if err != nil {
+		return nil, err
 	}
-	return &CapturePackets{Capture: *capture, Packets: packets, Total: total}, nil
+	return &CapturePackets{
+		Capture: *capture,
+		Packets: packets,
+		Total:   total,
+		Matched: matched,
+		Filter:  displayFilter,
+	}, nil
+}
+
+// Packet returns the full decoded detail for one 1-based frame number.
+func (m *CaptureManager) Packet(id string, number int) (*PacketDetail, error) {
+	capture, err := m.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if capture.Running() {
+		return nil, ErrCaptureRunning
+	}
+	path, err := m.PcapPath(id)
+	if err != nil {
+		return nil, err
+	}
+	return DecodePcapPacket(path, number)
 }
 
 // Delete stops the capture if needed, then removes its metadata and files.

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -303,6 +304,52 @@ func TestAPICaptures(t *testing.T) {
 	resp.Body.Close()
 	if len(packets.Packets) != 1 || packets.Total != 1 || packets.Packets[0].Protocol != "TCP" {
 		t.Fatalf("packets = %+v", packets)
+	}
+
+	// Wireshark-style display filter.
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/packets?filter=" + url.QueryEscape("tcp.port == 443"))
+	if err != nil {
+		t.Fatalf("GET filtered packets: %v", err)
+	}
+	var filtered CapturePackets
+	if err := json.NewDecoder(resp.Body).Decode(&filtered); err != nil {
+		t.Fatalf("decode filtered packets: %v", err)
+	}
+	resp.Body.Close()
+	if filtered.Matched != 1 || len(filtered.Packets) != 1 || filtered.Filter != "tcp.port == 443" {
+		t.Fatalf("filtered packets = %+v", filtered)
+	}
+
+	// Invalid filter is a client error.
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/packets?filter=" + url.QueryEscape("tcp.port =="))
+	if err != nil {
+		t.Fatalf("GET bad filter: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad filter = %d, want 400", resp.StatusCode)
+	}
+
+	// Full packet detail.
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/packets/1")
+	if err != nil {
+		t.Fatalf("GET packet detail: %v", err)
+	}
+	var detail PacketDetail
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode packet detail: %v", err)
+	}
+	resp.Body.Close()
+	if detail.Packet.Protocol != "TCP" || detail.Hex == "" || len(detail.Layers) == 0 {
+		t.Fatalf("detail = %+v", detail)
+	}
+	resp, err = http.Get(server.URL + "/api/captures/" + capture.ID + "/packets/99")
+	if err != nil {
+		t.Fatalf("GET missing packet: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing packet = %d, want 404", resp.StatusCode)
 	}
 
 	// Delete.

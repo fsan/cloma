@@ -63,6 +63,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/captures/{id}", a.handleCaptureGet)
 	mux.HandleFunc("GET /api/captures/{id}/pcap", a.handleCapturePcap)
 	mux.HandleFunc("GET /api/captures/{id}/packets", a.handleCapturePackets)
+	mux.HandleFunc("GET /api/captures/{id}/packets/{number}", a.handleCapturePacketDetail)
 	mux.HandleFunc("DELETE /api/captures/{id}", a.handleCaptureDelete)
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown API endpoint")
@@ -471,12 +472,27 @@ func (a *API) handleCapturePcap(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleCapturePackets(w http.ResponseWriter, r *http.Request) {
 	limit := queryInt(r, "limit", 500)
-	packets, err := a.captureManager().Packets(r.PathValue("id"), limit)
+	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
+	packets, err := a.captureManager().Packets(r.PathValue("id"), limit, filter)
 	if err != nil {
 		writeCaptureError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, packets)
+}
+
+func (a *API) handleCapturePacketDetail(w http.ResponseWriter, r *http.Request) {
+	number, err := strconv.Atoi(r.PathValue("number"))
+	if err != nil || number < 1 {
+		writeJSONError(w, http.StatusBadRequest, "packet number must be 1 or greater")
+		return
+	}
+	detail, err := a.captureManager().Packet(r.PathValue("id"), number)
+	if err != nil {
+		writeCaptureError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
 func (a *API) handleCaptureDelete(w http.ResponseWriter, r *http.Request) {
@@ -521,7 +537,7 @@ func dedupeStrings(values []string) []string {
 
 func writeCaptureError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, ErrCaptureNotFound), errors.Is(err, ErrCaptureNoPcap):
+	case errors.Is(err, ErrCaptureNotFound), errors.Is(err, ErrCaptureNoPcap), errors.Is(err, ErrPacketNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, ErrCaptureRunning):
 		writeJSONError(w, http.StatusConflict, err.Error())

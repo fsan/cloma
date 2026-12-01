@@ -472,7 +472,8 @@ network — the token travels in clear text otherwise.
 | `POST /api/captures/stop` | Stop captures (`{"ids": [...]}`, `{"sandboxes": [...]}`, or `{"all": true}`) |
 | `GET /api/captures/{id}` | One capture's metadata |
 | `GET /api/captures/{id}/pcap` | Download the pcap (Wireshark-ready) |
-| `GET /api/captures/{id}/packets` | Decoded packet summaries (`limit`) |
+| `GET /api/captures/{id}/packets` | Decoded packet summaries (`limit`, `filter`) |
+| `GET /api/captures/{id}/packets/{number}` | Full packet detail: protocol tree and hex bytes |
 | `DELETE /api/captures/{id}` | Stop (if needed) and delete a capture |
 | `GET /` | Embedded web UI (live log, connections, hosts and captures) |
 
@@ -527,6 +528,8 @@ cloma net capture list
 cloma net capture stop cap-1700000000-aa11bb22
 cloma net capture stop --all
 cloma net capture packets cap-1700000000-aa11bb22 --limit 200
+cloma net capture packets cap-1700000000-aa11bb22 \
+  --filter 'tcp.port == 443 and ip.addr == 10.0.0.1'
 
 # Open in Wireshark
 cloma net capture download cap-1700000000-aa11bb22 -o demo.pcap
@@ -546,6 +549,39 @@ Options:
 The web UI adds a **Captures** tab with sandbox checkboxes, a filter field,
 Start/Stop buttons, pcap download, a decoded packet list, and Delete. Starting
 from the UI with several sandboxes selected creates one capture per sandbox.
+
+#### Packet inspector
+
+Use the **Packet inspector** button in the top bar (or **Inspect** on a
+completed capture) to open the Wireshark-style view. It has:
+
+- a capture selector;
+- a **display filter** bar (server-side, Wireshark syntax subset);
+- a packet list with a selected row and up/down keyboard navigation;
+- a collapsible protocol tree for the selected frame — Frame, Ethernet/SLL,
+  VLAN, IPv4/IPv6, TCP/UDP/ICMP/ARP, HTTP, DNS and TLS fields;
+- a hex + ASCII dump. Clicking a field highlights its bytes in the dump.
+
+Display filters support comparisons, `contains`, `matches` (regular
+expressions), parentheses, and `and` / `or` / `not`:
+
+```text
+tcp.port == 443
+ip.addr == 10.0.0.0/8
+http.request.method == "GET" and http.host contains "example"
+dns.qry.name contains "example.com"
+tls.handshake.extensions_server_name contains "example"
+tcp.flags.syn == 1 and not arp
+frame.len > 100
+```
+
+Useful fields include `ip.src`/`ip.dst`/`ip.addr`, `ipv6.*`, `tcp.port` /
+`tcp.srcport` / `tcp.dstport`, `udp.port`, `tcp.len`, `tcp.flags.*`,
+`http.request.method` / `http.request.uri` / `http.host` / `http.response.code`,
+`dns.qry.name` / `dns.a` / `dns.cname`, and
+`tls.handshake.extensions_server_name`. Bare protocol names (`tcp`, `udp`,
+`http`, `dns`, `tls`, `arp`, `ip`, `ipv6`, `icmp`, `icmpv6`) test for a layer;
+`tcp contains "GET"` searches the TCP payload.
 
 Captures are stored under `~/.cloma/net/captures` (override with
 `CLOMA_NET_CAPTURE_DIR`, or set `CLOMA_STATE_DIR` for the whole state tree) as
@@ -578,6 +614,14 @@ sandbox needs apt/network access for that).
   run detached in the sandbox, so they survive a CLI/server restart; stop them
   explicitly (or delete them) to end recording. pcap files stay on the host
   until deleted.
+- The inspector decodes application protocols from a single transport segment
+  (HTTP headers/body, DNS questions/answers, TLS ClientHello SNI). It does not
+  reassemble TCP streams, decrypt TLS, decompress bodies, or decode HTTP/2.
+  Application decoding is best-effort; unknown payloads appear as `Data`.
+- The browser hex view renders at most 8 KiB and the packet list at most 5,000
+  matches; the downloaded pcap is the authoritative full capture. Display
+  filters are applied server-side over the whole capture, while the list shows
+  the first matches.
 
 ### Agent-specific configuration
 

@@ -109,7 +109,7 @@ func TestCaptureLifecycle(t *testing.T) {
 	if _, err := manager.PcapPath(capture.ID); !errors.Is(err, ErrCaptureRunning) {
 		t.Errorf("PcapPath while running = %v, want ErrCaptureRunning", err)
 	}
-	if _, err := manager.Packets(capture.ID, 10); !errors.Is(err, ErrCaptureRunning) {
+	if _, err := manager.Packets(capture.ID, 10, ""); !errors.Is(err, ErrCaptureRunning) {
 		t.Errorf("Packets while running = %v, want ErrCaptureRunning", err)
 	}
 
@@ -149,7 +149,7 @@ func TestCaptureLifecycle(t *testing.T) {
 		t.Errorf("cleanup script was not invoked: %+v", *calls)
 	}
 
-	packets, err := manager.Packets(capture.ID, 10)
+	packets, err := manager.Packets(capture.ID, 10, "")
 	if err != nil {
 		t.Fatalf("Packets: %v", err)
 	}
@@ -158,6 +158,28 @@ func TestCaptureLifecycle(t *testing.T) {
 	}
 	if packets.Packets[0].Protocol != "TCP" || packets.Packets[0].DstPort != 443 {
 		t.Errorf("packet = %+v", packets.Packets[0])
+	}
+
+	filtered, err := manager.Packets(capture.ID, 10, "tcp.port == 443")
+	if err != nil {
+		t.Fatalf("filtered Packets: %v", err)
+	}
+	if filtered.Matched != 1 || len(filtered.Packets) != 1 || filtered.Filter != "tcp.port == 443" {
+		t.Errorf("filtered packets = %+v", filtered)
+	}
+	if _, err := manager.Packets(capture.ID, 10, "tcp.port =="); err == nil {
+		t.Error("invalid display filter should fail")
+	}
+
+	detail, err := manager.Packet(capture.ID, 1)
+	if err != nil {
+		t.Fatalf("Packet detail: %v", err)
+	}
+	if detail.Packet.Protocol != "TCP" || detail.Hex == "" || len(detail.Layers) == 0 {
+		t.Errorf("detail = %+v", detail)
+	}
+	if _, err := manager.Packet(capture.ID, 2); !errors.Is(err, ErrPacketNotFound) {
+		t.Errorf("missing packet error = %v", err)
 	}
 
 	// Stopping again is idempotent.

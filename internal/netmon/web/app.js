@@ -27,6 +27,18 @@
     captureSandboxSignature: '',
     selectedCaptureID: '',
     capturePackets: null,
+    view: 'overview',
+    inspectorCaptureID: '',
+    inspectorCaptureSignature: 'unset',
+    inspectorFilter: '',
+    inspectorPackets: [],
+    inspectorTotal: 0,
+    inspectorMatched: 0,
+    inspectorSelected: 0,
+    inspectorDetail: null,
+    inspectorLoadedFor: '',
+    inspectorRequest: 0,
+    inspectorDetailRequest: 0,
     lastSeq: 0,
     eventCount: 0,
     policyEnabled: true,
@@ -167,7 +179,14 @@
         err.status = 401;
         throw err;
       }
-      if (!response.ok) throw new Error('HTTP ' + response.status);
+      if (!response.ok) {
+        return response.json().catch(function () { return {}; }).then(function (data) {
+          var failure = new Error((data && data.error) || ('HTTP ' + response.status));
+          failure.status = response.status;
+          failure.data = data;
+          throw failure;
+        });
+      }
       return response.json();
     });
   }
@@ -527,6 +546,11 @@
         box.appendChild(stopButton);
       }
       if (capture.size > 0 && capture.status !== 'running') {
+        var inspect = el('button', 'btn btn-xs', 'Inspect');
+        inspect.type = 'button';
+        inspect.addEventListener('click', function () { openInspector(capture.id); });
+        box.appendChild(inspect);
+
         var download = document.createElement('a');
         download.className = 'btn btn-xs';
         download.textContent = 'Download';
@@ -557,6 +581,9 @@
 
     if (state.selectedCaptureID && !captures.some(function (c) { return c.id === state.selectedCaptureID; })) {
       hidePackets();
+    }
+    if (state.view === 'inspector') {
+      renderInspectorCaptures();
     }
   }
 
@@ -692,6 +719,357 @@
     }).catch(function (err) {
       showCaptureMessage(captureErrorMessage(err), 'error');
     });
+  }
+
+  // ---- Packet inspector view -------------------------------------------
+
+  function completedCaptures() {
+    return (state.captures || []).filter(function (capture) {
+      return capture.status === 'completed' && capture.size > 0;
+    });
+  }
+
+  function setView(view) {
+    state.view = view;
+    var inspector = view === 'inspector';
+    document.body.classList.toggle('inspector-mode', inspector);
+    els.overviewView.classList.toggle('hidden', inspector);
+    els.inspectorView.classList.toggle('hidden', !inspector);
+    els.viewOverview.setAttribute('aria-pressed', inspector ? 'false' : 'true');
+    els.viewInspector.setAttribute('aria-pressed', inspector ? 'true' : 'false');
+    if (inspector) renderInspectorCaptures();
+  }
+
+  function openInspector(captureID) {
+    if (captureID && captureID !== state.inspectorCaptureID) {
+      state.inspectorFilter = '';
+      state.inspectorSelected = 0;
+    }
+    if (captureID) state.inspectorCaptureID = captureID;
+    setView('inspector');
+
+    var captures = completedCaptures();
+    if (!state.inspectorCaptureID && captures.length) {
+      state.inspectorCaptureID = captures[0].id;
+    }
+    renderInspectorCaptures();
+    if (els.inspectorFilter) els.inspectorFilter.value = state.inspectorFilter;
+    loadInspectorPackets();
+  }
+
+  function clearInspector() {
+    state.inspectorPackets = [];
+    state.inspectorTotal = 0;
+    state.inspectorMatched = 0;
+    state.inspectorSelected = 0;
+    state.inspectorDetail = null;
+    state.inspectorLoadedFor = '';
+    state.inspectorRequest++;
+    state.inspectorDetailRequest++;
+    if (!els.inspectorPacketsBody) return;
+    clear(els.inspectorPacketsBody);
+    els.inspectorEmpty.classList.remove('hidden');
+    els.inspectorListMeta.textContent = '';
+    els.inspectorCount.textContent = '';
+    els.inspectorDetailTitle.textContent = 'Packet details';
+    els.inspectorDetailMeta.textContent = '';
+    els.inspectorDetail.textContent = '';
+    els.inspectorDetail.appendChild(el('div', 'detail-empty', 'Select a packet to inspect its headers and bytes.'));
+    els.inspectorHex.textContent = '';
+    els.inspectorHexMeta.textContent = '';
+  }
+
+  function renderInspectorSelected(captures) {
+    if (!state.inspectorCaptureID) {
+      els.inspectorDownload.classList.add('hidden');
+      return;
+    }
+    els.inspectorCapture.value = state.inspectorCaptureID;
+    var selected = captures.find(function (capture) { return capture.id === state.inspectorCaptureID; });
+    if (!selected) {
+      els.inspectorDownload.classList.add('hidden');
+      return;
+    }
+    els.inspectorMeta.textContent = selected.id + ' · ' + selected.sandbox + ' · ' +
+      fmtBytes(selected.size) + ' · ' + (selected.packets || 0) + ' packets' +
+      (selected.filter ? ' · capture filter: ' + selected.filter : '');
+    els.inspectorDownload.href = withParams('/api/captures/' + encodeURIComponent(selected.id) + '/pcap',
+      token ? { token: token } : {});
+    els.inspectorDownload.setAttribute('download', selected.id + '.pcap');
+    els.inspectorDownload.classList.remove('hidden');
+  }
+
+  function renderInspectorCaptures() {
+    var captures = completedCaptures();
+    var signature = captures.map(function (capture) { return capture.id; }).join('|');
+    if (signature === state.inspectorCaptureSignature) {
+      renderInspectorSelected(captures);
+      return;
+    }
+    state.inspectorCaptureSignature = signature;
+    clear(els.inspectorCapture);
+
+    if (captures.length === 0) {
+      state.inspectorCaptureSignature = 'none';
+      var empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = 'No completed captures';
+      els.inspectorCapture.appendChild(empty);
+      els.inspectorCapture.disabled = true;
+      els.inspectorApply.disabled = true;
+      els.inspectorClear.disabled = true;
+      state.inspectorCaptureID = '';
+      els.inspectorMeta.textContent = 'No completed captures. Start one from the Captures tab.';
+      els.inspectorDownload.classList.add('hidden');
+      clearInspector();
+      return;
+    }
+
+    els.inspectorCapture.disabled = false;
+    els.inspectorApply.disabled = false;
+    els.inspectorClear.disabled = false;
+    captures.forEach(function (capture) {
+      var option = document.createElement('option');
+      option.value = capture.id;
+      option.textContent = capture.id + ' — ' + capture.sandbox + ' — ' + (capture.packets || 0) + ' pkts' +
+        (capture.filter ? ' — ' + capture.filter : '');
+      els.inspectorCapture.appendChild(option);
+    });
+
+    if (!captures.some(function (capture) { return capture.id === state.inspectorCaptureID; })) {
+      state.inspectorCaptureID = captures[0].id;
+      state.inspectorSelected = 0;
+      state.inspectorFilter = '';
+      els.inspectorFilter.value = '';
+    }
+    renderInspectorSelected(captures);
+    if (state.view === 'inspector' && state.inspectorCaptureID &&
+      state.inspectorLoadedFor !== state.inspectorCaptureID) {
+      loadInspectorPackets();
+    }
+  }
+
+  function loadInspectorPackets() {
+    var id = state.inspectorCaptureID;
+    if (!id) {
+      clearInspector();
+      return;
+    }
+    var request = ++state.inspectorRequest;
+    els.inspectorCount.textContent = 'Loading…';
+    clearInspectorError();
+    var params = { limit: 5000 };
+    if (state.inspectorFilter) params.filter = state.inspectorFilter;
+
+    getJSON('/api/captures/' + encodeURIComponent(id) + '/packets', params).then(function (data) {
+      if (request !== state.inspectorRequest) return;
+      state.inspectorPackets = data.packets || [];
+      state.inspectorTotal = data.total || 0;
+      state.inspectorMatched = data.matched || 0;
+      state.inspectorFilter = data.filter || state.inspectorFilter;
+      state.inspectorLoadedFor = id;
+      renderInspectorPackets();
+    }).catch(function (err) {
+      if (request !== state.inspectorRequest) return;
+      showInspectorError(err && err.message ? err.message : 'failed to load packets');
+      renderInspectorCount();
+    });
+  }
+
+  function renderInspectorPackets() {
+    var body = els.inspectorPacketsBody;
+    clear(body);
+    var packets = state.inspectorPackets || [];
+
+    packets.forEach(function (packet) {
+      var row = document.createElement('tr');
+      row.dataset.number = String(packet.index);
+      row.appendChild(el('td', 'num', String(packet.index)));
+      row.appendChild(el('td', 'dim', fmtPacketTime(packet.time)));
+      row.appendChild(el('td', null, packetEndpoint(packet.src, packet.src_port)));
+      row.appendChild(el('td', null, packetEndpoint(packet.dst, packet.dst_port)));
+      row.appendChild(el('td', null, packet.protocol || '—'));
+      row.appendChild(el('td', 'num', String(packet.length || 0)));
+      row.appendChild(el('td', 'wrap dim', packet.info || ''));
+      row.addEventListener('click', function () { selectInspectorPacket(packet.index); });
+      body.appendChild(row);
+    });
+
+    els.inspectorEmpty.classList.toggle('hidden', packets.length > 0);
+    renderInspectorCount();
+
+    var selected = state.inspectorSelected;
+    if (!packets.some(function (packet) { return packet.index === selected; })) {
+      selected = packets.length ? packets[0].index : 0;
+    }
+    state.inspectorSelected = selected;
+    Array.prototype.forEach.call(body.rows, function (row) {
+      row.classList.toggle('is-selected', Number(row.dataset.number) === selected);
+    });
+
+    if (selected) {
+      loadInspectorDetail(selected);
+    } else {
+      state.inspectorDetail = null;
+      els.inspectorDetail.textContent = '';
+      els.inspectorDetail.appendChild(el('div', 'detail-empty', 'Select a packet to inspect its headers and bytes.'));
+      els.inspectorDetailTitle.textContent = 'Packet details';
+      els.inspectorDetailMeta.textContent = '';
+      els.inspectorHex.textContent = '';
+      els.inspectorHexMeta.textContent = '';
+    }
+  }
+
+  function renderInspectorCount() {
+    var shown = state.inspectorPackets.length;
+    var text;
+    if (!state.inspectorCaptureID) {
+      text = '';
+    } else if (state.inspectorFilter) {
+      text = state.inspectorMatched + ' matched of ' + state.inspectorTotal + ' · showing ' + shown;
+    } else {
+      text = state.inspectorTotal + ' packets · showing ' + shown;
+    }
+    els.inspectorCount.textContent = text;
+    els.inspectorListMeta.textContent = state.inspectorTotal ? state.inspectorTotal + ' total' : '';
+  }
+
+  function selectInspectorPacket(number) {
+    state.inspectorSelected = number;
+    Array.prototype.forEach.call(els.inspectorPacketsBody.rows, function (row) {
+      row.classList.toggle('is-selected', Number(row.dataset.number) === number);
+    });
+    loadInspectorDetail(number);
+  }
+
+  function loadInspectorDetail(number) {
+    var id = state.inspectorCaptureID;
+    if (!id || !number) return;
+    var request = ++state.inspectorDetailRequest;
+    getJSON('/api/captures/' + encodeURIComponent(id) + '/packets/' + number).then(function (detail) {
+      if (request !== state.inspectorDetailRequest) return;
+      state.inspectorDetail = detail;
+      renderInspectorDetail(detail);
+    }).catch(function (err) {
+      if (request !== state.inspectorDetailRequest) return;
+      showInspectorError(err && err.message ? err.message : 'failed to load packet');
+    });
+  }
+
+  function renderInspectorDetail(detail) {
+    var packet = detail.packet || {};
+    els.inspectorDetailTitle.textContent = 'Packet #' + (packet.index || '?') + ' details';
+    els.inspectorDetailMeta.textContent = fmtPacketTime(packet.time) + ' · ' + (packet.length || 0) + ' bytes';
+    clear(els.inspectorDetail);
+
+    var layers = detail.layers || [];
+    if (!layers.length) {
+      els.inspectorDetail.appendChild(el('div', 'detail-empty', 'No protocol layers decoded.'));
+    }
+    layers.forEach(function (layer) {
+      var node = document.createElement('details');
+      node.className = 'detail-layer';
+      node.open = true;
+      node.appendChild(el('summary', null, layer.name));
+      var fields = el('div', 'detail-fields');
+      (layer.fields || []).forEach(function (field) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'detail-field';
+        button.appendChild(el('span', 'detail-field-name', field.name));
+        button.appendChild(el('span', 'detail-field-value', field.value));
+        button.addEventListener('click', function () { selectDetailField(button, field); });
+        fields.appendChild(button);
+      });
+      node.appendChild(fields);
+      els.inspectorDetail.appendChild(node);
+    });
+
+    renderHexDump(detail);
+  }
+
+  function selectDetailField(button, field) {
+    Array.prototype.forEach.call(els.inspectorDetail.querySelectorAll('.detail-field'), function (node) {
+      node.classList.remove('is-selected');
+    });
+    button.classList.add('is-selected');
+    highlightBytes(field.offset || 0, field.length || 0);
+  }
+
+  function renderHexDump(detail) {
+    var hex = detail.hex || '';
+    var totalBytes = Math.floor(hex.length / 2);
+    var maxBytes = Math.min(totalBytes, 8192);
+    var container = els.inspectorHex;
+    clear(container);
+
+    for (var start = 0; start < maxBytes; start += 16) {
+      var line = el('div', 'hex-line');
+      line.appendChild(el('span', 'hex-offset', padHex(start)));
+      var bytes = el('span', 'hex-bytes');
+      var ascii = '';
+      for (var i = 0; i < 16 && start + i < maxBytes; i++) {
+        var offset = start + i;
+        var byteHex = hex.substr(offset * 2, 2).toUpperCase();
+        var value = parseInt(byteHex, 16);
+        var byteSpan = el('span', 'hex-byte', byteHex);
+        byteSpan.dataset.offset = String(offset);
+        bytes.appendChild(byteSpan);
+        if (i < 15 && start + i + 1 < maxBytes) bytes.appendChild(document.createTextNode(' '));
+        ascii += value >= 0x20 && value < 0x7f ? String.fromCharCode(value) : '.';
+      }
+      line.appendChild(bytes);
+      line.appendChild(el('span', 'hex-ascii', ascii));
+      container.appendChild(line);
+    }
+    if (totalBytes > maxBytes) {
+      container.appendChild(el('div', 'hex-note', '… browser view truncated; download the pcap for the full frame.'));
+    }
+    els.inspectorHexMeta.textContent = (detail.packet && detail.packet.captured || totalBytes) + ' bytes' +
+      (detail.truncated ? ' (truncated)' : '');
+  }
+
+  function padHex(n) {
+    var value = n.toString(16).toUpperCase();
+    while (value.length < 4) value = '0' + value;
+    return value;
+  }
+
+  function highlightBytes(offset, length) {
+    var bytes = els.inspectorHex.querySelectorAll('.hex-byte');
+    var first = null;
+    var end = offset + (length || 0);
+    Array.prototype.forEach.call(bytes, function (node) {
+      var value = Number(node.dataset.offset);
+      var inside = length > 0 && value >= offset && value < end;
+      node.classList.toggle('hl', inside);
+      if (inside && !first) first = node;
+    });
+    if (first) first.scrollIntoView({ block: 'nearest' });
+  }
+
+  function showInspectorError(message) {
+    els.inspectorFilterError.textContent = message;
+    els.inspectorFilterError.classList.remove('hidden');
+  }
+
+  function clearInspectorError() {
+    els.inspectorFilterError.textContent = '';
+    els.inspectorFilterError.classList.add('hidden');
+  }
+
+  function applyInspectorFilter() {
+    state.inspectorFilter = els.inspectorFilter.value.trim();
+    state.inspectorSelected = 0;
+    loadInspectorPackets();
+  }
+
+  function clearInspectorFilter() {
+    state.inspectorFilter = '';
+    state.inspectorSelected = 0;
+    els.inspectorFilter.value = '';
+    clearInspectorError();
+    loadInspectorPackets();
   }
 
   function renderAll() {
@@ -967,6 +1345,29 @@
       endpoint: document.getElementById('endpoint'),
       sandboxList: document.getElementById('sandbox-list'),
       policyNote: document.getElementById('policy-note'),
+      overviewView: document.getElementById('overview-view'),
+      inspectorView: document.getElementById('inspector-view'),
+      viewOverview: document.getElementById('view-overview'),
+      viewInspector: document.getElementById('view-inspector'),
+      inspectorBack: document.getElementById('inspector-back'),
+      inspectorCaptures: document.getElementById('inspector-captures'),
+      inspectorDownload: document.getElementById('inspector-download'),
+      inspectorMeta: document.getElementById('inspector-meta'),
+      inspectorCapture: document.getElementById('inspector-capture'),
+      inspectorFilter: document.getElementById('inspector-filter'),
+      inspectorApply: document.getElementById('inspector-apply'),
+      inspectorClear: document.getElementById('inspector-clear'),
+      inspectorCount: document.getElementById('inspector-count'),
+      inspectorFilterError: document.getElementById('inspector-filter-error'),
+      inspectorListWrap: document.getElementById('inspector-list-wrap'),
+      inspectorListMeta: document.getElementById('inspector-list-meta'),
+      inspectorPacketsBody: document.getElementById('inspector-packets-body'),
+      inspectorEmpty: document.getElementById('inspector-empty'),
+      inspectorDetailTitle: document.getElementById('inspector-detail-title'),
+      inspectorDetailMeta: document.getElementById('inspector-detail-meta'),
+      inspectorDetail: document.getElementById('inspector-detail'),
+      inspectorHex: document.getElementById('inspector-hex'),
+      inspectorHexMeta: document.getElementById('inspector-hex-meta'),
       refresh: document.getElementById('refresh'),
       search: document.getElementById('search'),
       pause: document.getElementById('pause'),
@@ -1047,6 +1448,43 @@
     els.tabCaptures.addEventListener('click', function () { setTab('captures'); });
     els.captureStart.addEventListener('click', startCaptures);
     els.capturePacketsClose.addEventListener('click', hidePackets);
+
+    els.viewOverview.addEventListener('click', function () { setView('overview'); });
+    els.viewInspector.addEventListener('click', function () { openInspector(state.inspectorCaptureID || ''); });
+    els.inspectorBack.addEventListener('click', function () { setView('overview'); });
+    els.inspectorCaptures.addEventListener('click', function () {
+      setView('overview');
+      setTab('captures');
+    });
+    els.inspectorApply.addEventListener('click', applyInspectorFilter);
+    els.inspectorClear.addEventListener('click', clearInspectorFilter);
+    els.inspectorFilter.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        applyInspectorFilter();
+      }
+    });
+    els.inspectorCapture.addEventListener('change', function () {
+      state.inspectorCaptureID = els.inspectorCapture.value;
+      state.inspectorFilter = '';
+      state.inspectorSelected = 0;
+      els.inspectorFilter.value = '';
+      clearInspectorError();
+      loadInspectorPackets();
+    });
+    els.inspectorListWrap.addEventListener('keydown', function (event) {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      var packets = state.inspectorPackets;
+      if (!packets.length) return;
+      var current = packets.findIndex(function (packet) { return packet.index === state.inspectorSelected; });
+      if (current < 0) current = 0;
+      var next = event.key === 'ArrowDown' ? Math.min(current + 1, packets.length - 1) : Math.max(current - 1, 0);
+      event.preventDefault();
+      selectInspectorPacket(packets[next].index);
+      var row = els.inspectorPacketsBody.querySelector('tr[data-number="' + packets[next].index + '"]');
+      if (row) row.scrollIntoView({ block: 'nearest' });
+    });
+    els.inspectorDetail.appendChild(el('div', 'detail-empty', 'Select a packet to inspect its headers and bytes.'));
 
     refreshData();
     connectStream(true);
