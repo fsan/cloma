@@ -20,6 +20,7 @@ var (
 	pruneRegistry   bool
 	pruneWorkspaces bool
 	pruneTmpfs      bool
+	pruneCaptures   bool
 	pruneVM         bool
 	pruneOlderThan  string
 )
@@ -34,6 +35,7 @@ cloma keeps a few things outside the sandbox itself:
   registry    ~/.cloma/sandboxes/<name> metadata files
   workspace   scratch directories under ~/.cloma/workspaces
   tmpfs       --tempfs mount points and /tmp fallback directories
+  capture     completed/failed pcap and metadata under ~/.cloma/net/captures
   vm          Docker sandbox VM state under ~/.docker/sandboxes/vm
 
 When a sandbox is removed outside cloma (or a removal was interrupted), these
@@ -52,6 +54,7 @@ Examples:
   cloma prune --json                   # machine-readable report
   cloma prune --force --all            # remove every leftover category
   cloma prune --force --workspaces     # remove only scratch workspaces
+  cloma prune --force --captures       # remove completed network captures
   cloma prune --force --tmpfs --vm     # remove only ephemeral workspaces + VM state
   cloma prune --older-than 30d         # only items untouched for 30+ days
   cloma prune --force --workspaces --older-than 30d`,
@@ -65,6 +68,7 @@ func init() {
 	pruneCmd.Flags().BoolVar(&pruneRegistry, "registry", false, "Sandbox metadata files in ~/.cloma/sandboxes")
 	pruneCmd.Flags().BoolVar(&pruneWorkspaces, "workspaces", false, "Scratch workspaces in ~/.cloma/workspaces")
 	pruneCmd.Flags().BoolVar(&pruneTmpfs, "tmpfs", false, "Ephemeral --tempfs workspaces (mounts and /tmp fallback dirs)")
+	pruneCmd.Flags().BoolVar(&pruneCaptures, "captures", false, "Completed/failed network capture files under ~/.cloma/net/captures")
 	pruneCmd.Flags().BoolVar(&pruneVM, "vm", false, "Docker sandbox VM state under ~/.docker/sandboxes/vm")
 	pruneCmd.Flags().StringVar(&pruneOlderThan, "older-than", "", "Only include items untouched for at least this duration (e.g. 7d, 30d, 12h)")
 }
@@ -89,6 +93,9 @@ func runPrune(cmd *cobra.Command, args []string) error {
 	}
 	if pruneTmpfs {
 		kinds = append(kinds, sandbox.DanglingTmpfs)
+	}
+	if pruneCaptures {
+		kinds = append(kinds, sandbox.DanglingCapture)
 	}
 	if pruneVM {
 		kinds = append(kinds, sandbox.DanglingVM)
@@ -208,6 +215,12 @@ func outputPruneText(report *sandbox.DanglingReport, result *sandbox.CleanResult
 			}
 			detail += "evidence: " + item.Evidence
 		}
+		if item.Kind == sandbox.DanglingCapture && item.Files > 1 {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += fmt.Sprintf("%d files", item.Files)
+		}
 		if !item.Modified.IsZero() {
 			if detail != "" {
 				detail += " · "
@@ -242,7 +255,13 @@ func outputPruneText(report *sandbox.DanglingReport, result *sandbox.CleanResult
 
 	fmt.Printf("Removed %d item(s), freeing %s.\n", result.RemovedCount, humanBytesInt(result.FreedBytes))
 	for _, item := range result.Removed {
-		fmt.Printf("  ✓ %s\n", item.Path)
+		paths := item.Paths
+		if len(paths) == 0 {
+			paths = []string{item.Path}
+		}
+		for _, path := range paths {
+			fmt.Printf("  ✓ %s\n", path)
+		}
 	}
 	for _, failure := range result.Errors {
 		fmt.Printf("  ✗ %s: %s\n", failure.Path, failure.Error)

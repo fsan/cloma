@@ -45,6 +45,7 @@ contextBridge.exposeInMainWorld('cloma', {
   saveLog: (payload) => ipcRenderer.invoke('save-log', payload),
   openExternal: (target) => ipcRenderer.invoke('open-external', target),
   openLogs: (name) => ipcRenderer.invoke('open-logs', name),
+  openNetworkMonitor: () => ipcRenderer.invoke('open-network-monitor'),
   openTerminal: (name) => ipcRenderer.invoke('open-terminal', name),
   openPath: (target) => ipcRenderer.invoke('open-path', target),
   revealPath: (target) => ipcRenderer.invoke('reveal-path', target),

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -34,6 +35,10 @@ const (
 	// its sandbox was removed.
 	DanglingTmpfs DanglingKind = "tmpfs"
 
+	// DanglingCapture is a completed or failed network capture under
+	// ~/.cloma/net/captures. Active captures are skipped.
+	DanglingCapture DanglingKind = "capture"
+
 	// DanglingVM is leftover Docker Desktop sandbox VM state under
 	// ~/.docker/sandboxes/vm/<name> for a sandbox that no longer exists and
 	// which cloma's registry or a cloma tombstone proves was cloma-owned.
@@ -50,6 +55,7 @@ var danglingKindOrder = []DanglingKind{
 	DanglingRegistry,
 	DanglingWorkspace,
 	DanglingTmpfs,
+	DanglingCapture,
 	DanglingVM,
 	DanglingVMUnverified,
 }
@@ -71,6 +77,10 @@ var danglingKindInfoByKind = map[DanglingKind]danglingKindInfo{
 	DanglingTmpfs: {
 		Label:       "Ephemeral workspaces",
 		Description: "tmpfs mounts and /tmp fallback folders left behind by --tempfs",
+	},
+	DanglingCapture: {
+		Label:       "Network captures",
+		Description: "pcap files and capture metadata under ~/.cloma/net/captures",
 	},
 	DanglingVM: {
 		Label:       "Cloma VM state",
@@ -98,7 +108,8 @@ type DanglingItem struct {
 	Kind      DanglingKind `json:"kind"`
 	Name      string       `json:"name"`
 	Path      string       `json:"path"`
-	SizeBytes int64        `json:"size_bytes"` // allocated disk bytes, not logical length
+	Paths     []string     `json:"paths,omitempty"` // additional files removed with this item
+	SizeBytes int64        `json:"size_bytes"`      // allocated disk bytes, not logical length
 	Files     int64        `json:"files"`
 	Modified  time.Time    `json:"modified,omitempty"`
 	Mounted   bool         `json:"mounted,omitempty"`
@@ -165,8 +176,14 @@ func ParseDanglingKinds(values []string) ([]DanglingKind, error) {
 	wanted := make(map[DanglingKind]bool, len(values))
 	for _, v := range values {
 		kind := DanglingKind(strings.ToLower(strings.TrimSpace(v)))
+		switch kind {
+		case "captures":
+			kind = DanglingCapture
+		case "workspaces":
+			kind = DanglingWorkspace
+		}
 		if !ValidDanglingKind(kind) {
-			return nil, fmt.Errorf("unknown leftover category %q (want one of: registry, workspace, tmpfs, vm)", v)
+			return nil, fmt.Errorf("unknown leftover category %q (want one of: registry, workspace, tmpfs, capture, vm)", v)
 		}
 		if !CleanableDanglingKind(kind) {
 			return nil, fmt.Errorf("category %q is informational and cannot be cleaned", v)
@@ -509,6 +526,9 @@ func scanDangling(ctx context.Context, live []string) *DanglingReport {
 		})
 	}
 
+	// Completed network captures and their metadata.
+	scanNetworkCaptures(ctx, report)
+
 	sortDanglingItems(report.Items)
 	buildDanglingCategories(report)
 	return report
@@ -527,6 +547,210 @@ func danglingTmpfsItem(ctx context.Context, name, path string) DanglingItem {
 		Verified:  true,
 		Evidence:  "cloma ephemeral workspace",
 		Reason:    "ephemeral workspace left behind",
+	}
+}
+
+// networkCaptureDir returns the host directory used by `cloma net capture`
+// and the network monitor, honoring the same overrides as internal/netmon.
+func networkCaptureDir() string {
+	if dir := strings.TrimSpace(os.Getenv("CLOMA_NET_CAPTURE_DIR")); dir != "" {
+		return dir
+	}
+	if state := strings.TrimSpace(os.Getenv("CLOMA_STATE_DIR")); state != "" {
+		return filepath.Join(state, "net", "captures")
+	}
+	return filepath.Join(StateDir(), "net", "captures")
+}
+
+// captureFilePattern matches the files cloma writes for one capture:
+// <id>.json (metadata), <id>.pcap (downloaded capture), <id>.pcap.tmp
+// (download in progress) and <id>.<nanos>.tmp (metadata write in progress).
+var captureFilePattern = regexp.MustCompile(
+	`^(cap-[0-9]+-[0-9a-f]{8})(\.json|\.pcap|\.pcap\.tmp|\.[0-9]+\.tmp)$`)
+
+type networkCaptureMeta struct {
+	ID        string     `json:"id"`
+	Sandbox   string     `json:"sandbox"`
+	Status    string     `json:"status"`
+	StartedAt time.Time  `json:"started_at"`
+	StoppedAt *time.Time `json:"stopped_at"`
+	Packets   int64      `json:"packets"`
+	Error     string     `json:"error"`
+}
+
+func captureFileName(name string) (id, kind string, ok bool) {
+	m := captureFilePattern.FindStringSubmatch(name)
+	if m == nil {
+		return "", "", false
+	}
+	id = m[1]
+	switch m[2] {
+	case ".json":
+		return id, "json", true
+	case ".pcap":
+		return id, "pcap", true
+	case ".pcap.tmp":
+		return id, "pcap-tmp", true
+	default:
+		return id, "meta-tmp", true
+	}
+}
+
+func isCaptureFilePath(path string) bool {
+	return captureFilePattern.MatchString(filepath.Base(path))
+}
+
+func captureStatusActive(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "starting", "running", "stopping":
+		return true
+	}
+	return false
+}
+
+func allCaptureTempFiles(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, path := range files {
+		if !strings.HasSuffix(path, ".tmp") {
+			return false
+		}
+	}
+	return true
+}
+
+// scanNetworkCaptures adds completed/failed captures and stale capture temp
+// files. Active captures are skipped: their metadata is needed to stop them,
+// and their pcap is still in the sandbox.
+func scanNetworkCaptures(ctx context.Context, report *DanglingReport) {
+	dir := networkCaptureDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			report.Warnings = append(report.Warnings,
+				fmt.Sprintf("cannot read network captures %s: %v", dir, err))
+		}
+		return
+	}
+
+	type captureGroup struct {
+		id       string
+		files    []string
+		jsonPath string
+		pcapPath string
+		hasJSON  bool
+		meta     networkCaptureMeta
+		metaOK   bool
+	}
+	groups := make(map[string]*captureGroup)
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		id, kind, ok := captureFileName(entry.Name())
+		if !ok {
+			continue
+		}
+		group := groups[id]
+		if group == nil {
+			group = &captureGroup{id: id}
+			groups[id] = group
+		}
+		path := filepath.Join(dir, entry.Name())
+		group.files = append(group.files, path)
+		switch kind {
+		case "json":
+			group.jsonPath = path
+			group.hasJSON = true
+		case "pcap":
+			group.pcapPath = path
+		}
+	}
+
+	for _, group := range groups {
+		if group.hasJSON {
+			if data, readErr := os.ReadFile(group.jsonPath); readErr == nil {
+				var meta networkCaptureMeta
+				if jsonUnmarshal(data, &meta) == nil {
+					group.meta = meta
+					group.metaOK = true
+				}
+			}
+		}
+		if group.metaOK && captureStatusActive(group.meta.Status) {
+			continue
+		}
+
+		var size, files int64
+		var newest time.Time
+		for _, path := range group.files {
+			fileSize, fileCount, modified := pathSize(ctx, path)
+			size += fileSize
+			files += fileCount
+			if modified.After(newest) {
+				newest = modified
+			}
+		}
+		// A group with only temp files and no metadata may be a write or
+		// download in progress. Leave recent ones alone.
+		if !group.hasJSON && allCaptureTempFiles(group.files) &&
+			!newest.IsZero() && time.Since(newest) < time.Hour {
+			continue
+		}
+		if newest.IsZero() && group.metaOK {
+			if group.meta.StoppedAt != nil {
+				newest = *group.meta.StoppedAt
+			}
+			if newest.IsZero() {
+				newest = group.meta.StartedAt
+			}
+		}
+
+		primary := group.pcapPath
+		if primary == "" {
+			primary = group.jsonPath
+		}
+		if primary == "" && len(group.files) > 0 {
+			primary = group.files[0]
+		}
+
+		reason := "network capture"
+		switch {
+		case !group.hasJSON:
+			reason = "capture file without metadata"
+		case !group.metaOK:
+			reason = "unreadable capture metadata"
+		default:
+			if group.meta.Sandbox != "" {
+				reason += " for " + group.meta.Sandbox
+			}
+			if group.meta.Status != "" {
+				reason += " (" + group.meta.Status + ")"
+			}
+			if group.meta.Packets > 0 {
+				reason += fmt.Sprintf(", %d packets", group.meta.Packets)
+			}
+			if group.meta.Error != "" {
+				reason += ": " + group.meta.Error
+			}
+		}
+		if !group.hasJSON && allCaptureTempFiles(group.files) {
+			reason = "orphaned capture temp file"
+		}
+
+		report.Items = append(report.Items, DanglingItem{
+			Kind:      DanglingCapture,
+			Name:      group.id,
+			Path:      primary,
+			Paths:     append([]string(nil), group.files...),
+			SizeBytes: size,
+			Files:     files,
+			Modified:  newest,
+			Verified:  true,
+			Evidence:  "cloma network capture",
+			Reason:    reason,
+		})
 	}
 }
 
@@ -585,7 +809,8 @@ func cleanDanglingReport(report *DanglingReport, kinds []DanglingKind) *CleanRes
 
 func removeDanglingItem(item DanglingItem, regDir, wsDir, vmDir string) error {
 	name := filepath.Base(item.Path)
-	if !strings.HasPrefix(name, "cloma-") {
+	// Capture files use cap-* names and have their own, stricter guard below.
+	if item.Kind != DanglingCapture && !strings.HasPrefix(name, "cloma-") {
 		return fmt.Errorf("refusing to remove %s: not a cloma-managed name", item.Path)
 	}
 
@@ -610,6 +835,25 @@ func removeDanglingItem(item DanglingItem, regDir, wsDir, vmDir string) error {
 			return fmt.Errorf("refusing to remove %s: not a cloma ephemeral workspace", item.Path)
 		}
 		return workspace.UnmountTmpfs(item.Path)
+
+	case DanglingCapture:
+		dir := networkCaptureDir()
+		paths := item.Paths
+		if len(paths) == 0 {
+			paths = []string{item.Path}
+		}
+		for _, path := range paths {
+			if !isDirectChild(dir, path) {
+				return fmt.Errorf("refusing to remove %s: outside %s", path, dir)
+			}
+			if !isCaptureFilePath(path) {
+				return fmt.Errorf("refusing to remove %s: not a cloma capture file", path)
+			}
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return nil
 
 	case DanglingVM:
 		if !isDirectChild(vmDir, item.Path) {

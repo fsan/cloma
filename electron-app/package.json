@@ -1,6 +1,6 @@
 {
   "name": "cloma",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "cloma menu bar app for managing Docker sandboxes",
   "main": "main.js",
   "scripts": {

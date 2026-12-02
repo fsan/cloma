@@ -2,11 +2,15 @@ const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell, dialog, Not
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const http = require('http');
 const { spawn } = require('child_process');
 
 let tray = null;
 let window = null;
 let logWindows = new Map(); // name -> BrowserWindow
+let netMonitorWindow = null;
+let netServer = null;       // { proc, url, owned }
+let netServerPromise = null;
 
 // Menu bar popover dimensions. Kept in one place because showWindow() clamps
 // the window to the screen work area.
@@ -457,6 +461,10 @@ function createTray() {
 
   const menu = Menu.buildFromTemplate([
     { label: 'Show cloma', click: () => showWindow() },
+    {
+      label: 'Network Monitor…',
+      click: () => { openNetworkMonitorFromMenu(); },
+    },
     { type: 'separator' },
     {
       label: 'Scan for Leftover Data',
@@ -787,6 +795,8 @@ ipcMain.handle('open-logs', async (event, name) => {
   return { ok: true };
 });
 
+ipcMain.handle('open-network-monitor', async () => openNetworkMonitor());
+
 ipcMain.handle('refresh', async () => {
   const { sandboxes, error } = await listSandboxes();
   if (!error) updateTrayTitle(sandboxes);
@@ -888,6 +898,233 @@ ipcMain.handle('stop-log-stream', async (event, name) => {
   return { ok: true };
 });
 
+// ---- Network monitor ------------------------------------------------------
+//
+// The network inspector is the embedded web UI served by `cloma net serve`.
+// The app opens it in a normal resizable window and manages the server: prefer
+// an already-running instance on the default loopback port, otherwise start
+// one on an ephemeral port. A server this app started is stopped when the
+// monitor window closes or the app quits; an external one is left alone.
+
+function probeNetServer(baseUrl = 'http://127.0.0.1:8787') {
+  return new Promise((resolve) => {
+    const req = http.get(`${baseUrl}/api/health`, { timeout: 900 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 64 * 1024) req.destroy();
+      });
+      res.on('end', () => {
+        if (res.statusCode !== 200) return resolve(null);
+        try {
+          const data = JSON.parse(body);
+          const looksLikeCloma = data && (data.ok === true || data.version !== undefined);
+          const hasStore = data
+            && (typeof data.sandboxes === 'number'
+              || typeof data.events === 'number'
+              || typeof data.subscribers === 'number');
+          return resolve(looksLikeCloma && hasStore ? baseUrl.replace(/\/$/, '') : null);
+        } catch (e) {
+          return resolve(null);
+        }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+function spawnNetServer() {
+  return new Promise((resolve, reject) => {
+    const bin = clomaBin();
+    const args = ['net', 'serve', '--addr', '127.0.0.1:0'];
+    debug(`net: starting ${bin} ${args.join(' ')}`);
+    const proc = spawn(bin, args, {
+      env: augmentedEnv(),
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timer = null;
+
+    const clearTimer = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    const fail = (message) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      try { process.kill(-proc.pid, 'SIGKILL'); } catch (e) {
+        try { proc.kill('SIGKILL'); } catch (e2) {}
+      }
+      reject(new Error(message));
+    };
+    const succeed = (url) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      debug(`net: server ready at ${url}`);
+      resolve({ proc, url, owned: true });
+    };
+
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      stdout += chunk;
+      const match = stdout.match(/Web UI:\s+(https?:\/\/\S+)/)
+        || stdout.match(/Network inspector API:\s+(https?:\/\/\S+)/);
+      if (match) succeed(match[1].replace(/\/$/, ''));
+    });
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk;
+      const line = String(chunk).trim();
+      if (line) debug(`net: ${line}`);
+    });
+    proc.on('error', (err) => fail(`failed to start the network inspector: ${err.message}`));
+    proc.on('exit', (code, signal) => {
+      if (!settled) {
+        const detail = stderr.trim() || stdout.trim() || `exit ${code}${signal ? ` (${signal})` : ''}`;
+        fail(`network inspector exited before it was ready: ${detail}`);
+        return;
+      }
+      debug(`net: server exited code=${code} signal=${signal || ''}`);
+      if (netServer && netServer.proc === proc) netServer = null;
+    });
+
+    timer = setTimeout(() => fail('network inspector did not start within 12s'), 12000);
+  });
+}
+
+async function ensureNetServer() {
+  if (netServer && netServer.proc && netServer.proc.exitCode === null) return netServer;
+  if (netServer && !netServer.proc) return netServer; // reused external server
+  if (netServerPromise) return netServerPromise;
+
+  netServerPromise = (async () => {
+    const external = await probeNetServer();
+    if (external) {
+      debug(`net: reusing existing server at ${external}`);
+      return { proc: null, url: external, owned: false };
+    }
+    return spawnNetServer();
+  })();
+
+  try {
+    netServer = await netServerPromise;
+    return netServer;
+  } finally {
+    netServerPromise = null;
+  }
+}
+
+function stopNetServer() {
+  const server = netServer;
+  netServer = null;
+  if (!server || !server.owned || !server.proc) return;
+  const proc = server.proc;
+  try {
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch (e) {
+    try { proc.kill('SIGTERM'); } catch (e2) {}
+  }
+  setTimeout(() => {
+    try { process.kill(-proc.pid, 'SIGKILL'); } catch (e) {}
+  }, 1500);
+}
+
+function createNetworkMonitorWindow(url) {
+  if (netMonitorWindow && !netMonitorWindow.isDestroyed()) {
+    netMonitorWindow.show();
+    netMonitorWindow.focus();
+    return;
+  }
+
+  debug(`net: opening monitor at ${url}`);
+  netMonitorWindow = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    minWidth: 900,
+    minHeight: 600,
+    show: false,
+    title: 'cloma — Network Monitor',
+    backgroundColor: '#101014',
+    autoHideMenuBar: true,
+    webPreferences: {
+      // This page is served by cloma over loopback. Keep it isolated from the
+      // Electron bridge: it needs no Node APIs.
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  netMonitorWindow.setMenuBarVisibility(false);
+  netMonitorWindow.loadURL(url);
+  const show = () => {
+    if (netMonitorWindow && !netMonitorWindow.isDestroyed()) {
+      netMonitorWindow.show();
+      netMonitorWindow.focus();
+    }
+  };
+  netMonitorWindow.once('ready-to-show', show);
+  netMonitorWindow.webContents.on('did-finish-load', show);
+  // Fallback for environments where ready-to-show does not fire.
+  setTimeout(show, 2000);
+
+  netMonitorWindow.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => {
+    debug(`net: monitor failed to load code=${code} desc=${desc} url=${failedUrl}`);
+  });
+  netMonitorWindow.webContents.setWindowOpenHandler(({ url: target }) => {
+    if (/^https?:\/\//i.test(target)) shell.openExternal(target);
+    return { action: 'deny' };
+  });
+  netMonitorWindow.on('closed', () => {
+    netMonitorWindow = null;
+    // Stop a server this app started; leave an external `cloma net serve`
+    // instance running.
+    stopNetServer();
+  });
+}
+
+async function openNetworkMonitor() {
+  if (netMonitorWindow && !netMonitorWindow.isDestroyed()) {
+    // If a server this app owned died, restart it and reload the page. An
+    // external server has no proc handle and is assumed to still be running.
+    const serverAlive = netServer ? (!netServer.proc || netServer.proc.exitCode === null) : false;
+    if (!serverAlive) {
+      try {
+        const server = await ensureNetServer();
+        netMonitorWindow.loadURL(server.url);
+      } catch (e) {
+        return { ok: false, error: e.message || String(e) };
+      }
+    }
+    netMonitorWindow.show();
+    netMonitorWindow.focus();
+    return { ok: true };
+  }
+  try {
+    const server = await ensureNetServer();
+    createNetworkMonitorWindow(server.url);
+    return { ok: true, url: server.url };
+  } catch (e) {
+    debug(`net: opening monitor failed: ${e.message || e}`);
+    return { ok: false, error: e.message || String(e) };
+  }
+}
+
+async function openNetworkMonitorFromMenu() {
+  const res = await openNetworkMonitor();
+  if (!res.ok) {
+    dialog.showErrorBox('cloma network monitor', res.error || 'Failed to start the network monitor.');
+  }
+}
+
 // ---- App lifecycle ----
 
 app.whenReady().then(() => {
@@ -928,8 +1165,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
-  // Kill any lingering log streams.
+  // Kill any lingering log streams and a network inspector this app started.
   for (const [, proc] of logStreams) {
     try { proc.kill(); } catch (e) {}
   }
+  stopNetServer();
 });

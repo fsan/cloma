@@ -150,15 +150,23 @@ without opening a terminal:
 - **Lifecycle actions** — start, stop, restart, stream logs, open a shell,
   reveal the workspace in Finder, or delete safely through `cloma clean`.
 - **Cleanup tab** — scan `~/.cloma` and Docker's sandbox VM state for orphaned
-  metadata, scratch workspaces, `--tempfs` folders and VM directories. Expand
-  any category to inspect its exact items, sizes, age, ownership evidence and
-  reveal paths in Finder. A retention selector limits results to items
-  untouched for 7, 30 or 90 days; the scan is always a dry run and deletion
-  requires confirmation. Docker VM folders are only cleanable when cloma's
-  registry or ownership tombstone proves they belong to cloma; unverified
-  `cloma-*` VM folders are listed with their size but never deleted.
+  metadata, scratch workspaces, `--tempfs` folders, network captures and VM
+  directories. Expand any category to inspect its exact items, sizes, age,
+  ownership evidence and reveal paths in Finder. A retention selector limits
+  results to items untouched for 7, 30 or 90 days; the scan is always a dry run
+  and deletion requires confirmation. Docker VM folders are only cleanable when
+  cloma's registry or ownership tombstone proves they belong to cloma;
+  unverified `cloma-*` VM folders are listed with their size but never deleted.
+  Active network captures are not listed for deletion; completed/failed
+  captures and stale temp files are.
 - **Log window** — search and highlight, show only matching lines, cap the
   retained line count, copy, and export the visible log to a file.
+- **Network monitor window** — opens the embedded `cloma net` web UI in a
+  normal, resizable window with live flows, host policy decisions, packet
+  captures and the Wireshark-style inspector. The app starts `cloma net serve`
+  automatically (or reuses one already on `127.0.0.1:8787`) and stops a server
+  it started when the window closes. Use the globe button, the header menu,
+  the tray menu, or `⌘3`.
 - **Menu bar counter** — the tray icon shows how many sandboxes are running.
 - **Update check** — check the latest cloma release from the header menu and
   open the releases page when an update is available.
@@ -602,6 +610,17 @@ Options:
 The web UI adds a **Captures** tab with sandbox checkboxes, a filter field,
 Start/Stop buttons, pcap download, a decoded packet list, and Delete. Starting
 from the UI with several sandboxes selected creates one capture per sandbox.
+
+Completed/failed captures and stale capture temp files can also be inspected
+and removed from the Cleanup tab or with:
+
+```bash
+cloma prune --captures            # dry run
+cloma prune --force --captures    # delete completed/failed captures
+```
+
+Active captures are never deleted by cleanup; stop them first in the network
+monitor or with `cloma net capture stop`.
 
 #### Packet inspector
 
@@ -1196,6 +1215,7 @@ categories (or `--all`) to delete.
 | `registry` | `~/.cloma/sandboxes` | Sandbox metadata for a sandbox that is gone |
 | `workspaces` | `~/.cloma/workspaces` | Scratch workspaces created by runs without `--workspace` |
 | `tmpfs` | `~/.cloma/tmpfs`, `/tmp/cloma-*` | `--tempfs` mounts and fallback directories |
+| `capture` | `~/.cloma/net/captures` | Completed/failed pcap captures and their metadata (active captures are skipped) |
 | `vm` | `~/.docker/sandboxes/vm` | Docker VM state **proven cloma-owned** by a registry entry or tombstone |
 | `vm-unverified` | `~/.docker/sandboxes/vm` | `cloma-*` VM directories with no cloma ownership record — reported but **never deleted** |
 
@@ -1233,6 +1253,11 @@ Safety rules:
 - Reported sizes are **allocated disk blocks**, not logical file length.
   Docker's `Docker.raw` VM images are sparse, so this avoids overstating the
   space that deleting an item would actually return.
+- Network captures are grouped per capture: the `.json` metadata and `.pcap`
+  are removed together. Captures still in `starting`, `running` or `stopping`
+  state are never reported or deleted. Orphaned pcap files and temp files older
+  than one hour are cleanable. `CLOMA_NET_CAPTURE_DIR` and
+  `CLOMA_STATE_DIR/net/captures` are honored.
 
 #### How Docker VM state ownership is proven
 

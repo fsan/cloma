@@ -24,15 +24,21 @@ Docker sandboxes without opening a terminal:
 - **Port publishing** — map host loopback ports to sandbox ports and unpublish
 - **Start / stop / restart** sandboxes and **view logs** in a streaming window
   with search, highlighting, match-only filtering, buffer limits and file export
+- **Network monitor window** — a normal, resizable window that loads the
+  embedded `cloma net serve` web UI (live flows, host decisions, captures,
+  packet inspector). The app starts the server on an ephemeral loopback port or
+  reuses one already on `127.0.0.1:8787`, and stops it when the window closes if
+  it started it. Open it with the globe button, header/tray menu, or `⌘3`.
 - **Delete** a sandbox safely through `cloma clean` (clears metadata and
   `--tempfs` workspaces)
 - **Cleanup tab** — scan for orphaned registry entries, scratch workspaces,
-  ephemeral workspaces and Docker sandbox VM state, with a retention filter
-  (7/30/90 days); expand any category to inspect its exact paths, sizes, age,
-  ownership evidence and reveal them in Finder. Scans are dry runs and deletion
-  requires confirmation. Docker VM folders are only cleanable with a cloma
-  registry entry or ownership tombstone; unverified `cloma-*` VM folders are
-  shown with their size but kept
+  ephemeral workspaces, completed network captures and Docker sandbox VM state,
+  with a retention filter (7/30/90 days); expand any category to inspect its
+  exact paths, sizes, age, ownership evidence and reveal them in Finder. Scans
+  are dry runs and deletion requires confirmation. Docker VM folders are only
+  cleanable with a cloma registry entry or ownership tombstone; unverified
+  `cloma-*` VM folders are shown with their size but kept; active network
+  captures are never listed for deletion
 - **Menu bar counter** — the tray icon shows the number of running sandboxes
 - **Update check** — query the latest cloma release from the header menu
 
@@ -78,6 +84,7 @@ The renderer talks to the Go CLI exclusively through the preload bridge:
 | `set-policy` | `cloma policy set --name … --allow-ports …` |
 | `publish-port`, `unpublish-port` | `cloma ports publish|unpublish …` |
 | `check-updates` | `cloma update --check --json` |
+| `open-network-monitor` | `cloma net serve --addr 127.0.0.1:0` (or reuse `127.0.0.1:8787`) |
 | `notify` | Electron `Notification` |
 | `save-log` | native save dialog + `fs.writeFile` |
 

@@ -263,6 +263,7 @@ const ICONS = {
   clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>',
   lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  capture: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></svg>',
 };
 
 // ---- State -----------------------------------------------------------------
@@ -332,6 +333,7 @@ if (!RETENTION_OPTIONS.some((option) => option.value === state.cleanup.retention
 const els = {
   refreshBtn: $('refresh-btn'),
   menuBtn: $('menu-btn'),
+  networkBtn: $('network-btn'),
   tabSandboxesBtn: $('tab-sandboxes-btn'),
   tabCleanupBtn: $('tab-cleanup-btn'),
   tabCount: $('tab-count'),
@@ -1446,6 +1448,16 @@ async function openShell(name) {
   }
 }
 
+async function openNetworkMonitorWindow() {
+  if (!api) return;
+  try {
+    const res = await api.openNetworkMonitor();
+    if (!res.ok) toast(res.error || 'Could not open the network monitor', 'error', 8000);
+  } catch (e) {
+    toast(`Network monitor failed: ${e && e.message ? e.message : String(e)}`, 'error', 8000);
+  }
+}
+
 // ---- Menus -----------------------------------------------------------------
 
 function closePopover() {
@@ -1562,6 +1574,10 @@ function openHeaderMenu(anchor) {
       onSelect: () => quickBulk('restart'),
     },
     { type: 'sep' },
+    {
+      label: 'Network monitor', icon: ICONS.network,
+      onSelect: () => openNetworkMonitorWindow(),
+    },
     {
       label: 'Scan for leftover data', icon: ICONS.trash,
       onSelect: () => switchTab('cleanup', true),
@@ -1697,6 +1713,7 @@ function showShortcuts() {
       '⌘R        Refresh sandboxes and usage',
       '⌘1        Sandboxes tab',
       '⌘2        Cleanup tab',
+      '⌘3        Network monitor window',
       '/         Focus search',
       'Esc       Close menu / modal / window',
       'Enter     Expand the focused sandbox',
@@ -2024,6 +2041,7 @@ const CATEGORY_ICONS = {
   registry: ICONS.database,
   workspace: ICONS.folder,
   tmpfs: ICONS.layers,
+  capture: ICONS.capture,
   vm: ICONS.harddrive,
   'vm-unverified': ICONS.lock,
 };
@@ -2301,6 +2319,7 @@ async function cleanDangling() {
 
 els.refreshBtn.addEventListener('click', () => refreshList());
 els.menuBtn.addEventListener('click', () => openHeaderMenu(els.menuBtn));
+els.networkBtn.addEventListener('click', () => openNetworkMonitorWindow());
 els.viewBtn.addEventListener('click', () => openViewMenu(els.viewBtn));
 els.versionBtn.addEventListener('click', showAbout);
 
@@ -2537,6 +2556,11 @@ window.addEventListener('keydown', (event) => {
   if (mod && event.key === '2') {
     event.preventDefault();
     switchTab('cleanup');
+    return;
+  }
+  if (mod && event.key === '3') {
+    event.preventDefault();
+    openNetworkMonitorWindow();
     return;
   }
   if (event.key === '/' && !isTypingTarget(event.target)) {
