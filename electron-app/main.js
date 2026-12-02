@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, shell, dialog, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -7,6 +7,11 @@ const { spawn } = require('child_process');
 let tray = null;
 let window = null;
 let logWindows = new Map(); // name -> BrowserWindow
+
+// Menu bar popover dimensions. Kept in one place because showWindow() clamps
+// the window to the screen work area.
+const WINDOW_WIDTH = 460;
+const WINDOW_HEIGHT = 660;
 
 // ---- Debug logging ----
 // Write to ~/Library/Logs/cloma-app.log on macOS so issues can be diagnosed.
@@ -228,24 +233,62 @@ async function checkSandboxCLI() {
   return { ok: res.code === 0, path, error: res.code !== 0 ? (res.stderr || res.stdout || 'failed to run') : null };
 }
 
-// Start a sandbox: `exec` starts a stopped sandbox. We run a trivial command
-// so the sandbox starts without launching an agent.
+// Start a sandbox through the cloma CLI. `cloma start` boots the sandbox with
+// a trivial exec, starts it without launching an agent, and knows how to
+// resolve labels.
 async function startSandbox(name) {
-  return runSandbox(['exec', name, 'true']);
+  return cloma(['start', name], { timeout: 30000 });
 }
 
-// Stop a sandbox.
+// Stop a sandbox through the cloma CLI.
 async function stopSandbox(name) {
-  return runSandbox(['stop', name]);
+  return cloma(['stop', name], { timeout: 30000 });
 }
 
-// Remove a sandbox (force or not). `sbx rm` prompts unless --force is passed,
-// so the non-interactive GUI always forces.
-async function removeSandbox(name, force) {
-  const args = ['rm'];
-  if (force || sandboxBin().prefix.length === 0) args.push('--force');
-  args.push(name);
-  return runSandbox(args);
+// Restart a sandbox through the cloma CLI.
+async function restartSandbox(name) {
+  return cloma(['restart', name], { timeout: 60000 });
+}
+
+// Remove a sandbox through `cloma clean --force`. This is important: removing
+// with `sbx rm` directly would leave cloma's registry entry and any --tempfs
+// workspace behind. `cloma clean` stops the sandbox, removes it, clears the
+// registry, and unmounts a tmpfs workspace.
+async function removeSandbox(name) {
+  return cloma(['clean', '--name', name, '--force'], { timeout: 45000 });
+}
+
+// Bulk start/stop: one cloma invocation, which loops over names internally.
+async function bulkSandboxAction(action, names) {
+  if (!Array.isArray(names) || names.length === 0) return { ok: true, error: null };
+  const res = await cloma([action, ...names], { timeout: 90000 });
+  return {
+    ok: res.code === 0,
+    error: res.code === 0 ? null : (res.stderr || res.stdout || `${action} failed`).trim(),
+  };
+}
+
+// Bulk delete uses one `cloma clean` invocation, which checks existence once,
+// then stops and removes each sandbox in sequence. This also clears registry
+// entries and --tempfs workspaces for every sandbox.
+async function bulkDelete(names) {
+  if (!Array.isArray(names) || names.length === 0) {
+    return { ok: true, error: null, results: [] };
+  }
+  const res = await cloma(['clean', '--force', ...names], { timeout: 180000 });
+  return {
+    ok: res.code === 0,
+    error: res.code === 0 ? null : (res.stderr || res.stdout || 'delete failed').trim(),
+    results: names.map((name) => ({ name, ok: res.code === 0 })),
+  };
+}
+
+// Parse the JSON that a cloma command writes to stdout. cloma may print
+// informational lines to stderr, which callers surface separately.
+function parseClomaJSON(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) throw new Error('empty response');
+  return JSON.parse(text);
 }
 
 // Get logs for a sandbox.
@@ -285,8 +328,8 @@ function createTrayIcon() {
 
 function createWindow() {
   window = new BrowserWindow({
-    width: 420,
-    height: 560,
+    width: WINDOW_WIDTH,
+    height: WINDOW_HEIGHT,
     show: false,
     frame: false,
     resizable: false,
@@ -298,6 +341,9 @@ function createWindow() {
     transparent: true,
     hasShadow: true,
     backgroundColor: '#00000000',
+    ...(process.platform === 'darwin'
+      ? { vibrancy: 'popover', visualEffectState: 'active' }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -319,6 +365,12 @@ function createWindow() {
     debug(`renderer preload-error: ${preloadPath} ${error}`);
   });
 
+  window.on('show', () => {
+    if (window && window.webContents) {
+      window.webContents.send('window-shown');
+    }
+  });
+
   window.on('blur', () => {
     if (window && window.isVisible()) {
       window.hide();
@@ -337,8 +389,8 @@ function showWindow() {
   const display = screen.getDisplayNearestPoint({ x: trayBounds.x, y: trayBounds.y });
   const workArea = display.workArea;
 
-  const width = 420;
-  const height = 560;
+  const width = WINDOW_WIDTH;
+  const height = Math.min(WINDOW_HEIGHT, workArea.height - 16);
   let x = Math.round(trayBounds.x + trayBounds.width / 2 - width / 2);
   let y = Math.round(trayBounds.y + trayBounds.height + 4);
 
@@ -349,6 +401,7 @@ function showWindow() {
     // If it would overflow the bottom, show above the tray icon.
     y = Math.round(trayBounds.y - height - 4);
   }
+  if (y < workArea.y) y = workArea.y;
 
   window.setBounds({ x, y, width, height });
   window.show();
@@ -367,6 +420,36 @@ function toggleWindow() {
   }
 }
 
+function sendToRenderer(channel, payload) {
+  if (window && window.webContents && !window.webContents.isDestroyed()) {
+    window.webContents.send(channel, payload);
+  }
+}
+
+// Show the popover and ask the renderer to switch to a tab (optionally
+// triggering a scan there). Used by the tray menu.
+function showTab(tab, scan) {
+  showWindow();
+  setTimeout(() => sendToRenderer('navigate', { tab, scan: !!scan }), 60);
+}
+
+// Cap the menu bar counter so a large fleet does not widen the tray item.
+const maxTrayCount = 99;
+
+// Reflect the running sandbox count in the macOS menu bar: a small number
+// beside the template icon, and a descriptive tooltip. Other platforms keep
+// the plain tooltip.
+function updateTrayTitle(sandboxes) {
+  if (!tray) return;
+  const list = Array.isArray(sandboxes) ? sandboxes : [];
+  const running = list.filter((sb) => sb && sb.status === 'running').length;
+  const total = list.length;
+  tray.setToolTip(total ? `cloma — ${running} running / ${total} total` : 'cloma');
+  if (process.platform === 'darwin' && typeof tray.setTitle === 'function') {
+    tray.setTitle(running > maxTrayCount ? ' 99+' : (running > 0 ? ` ${running}` : ''));
+  }
+}
+
 function createTray() {
   const icon = createTrayIcon();
   tray = new Tray(icon);
@@ -375,6 +458,16 @@ function createTray() {
   const menu = Menu.buildFromTemplate([
     { label: 'Show cloma', click: () => showWindow() },
     { type: 'separator' },
+    {
+      label: 'Scan for Leftover Data',
+      click: () => showTab('cleanup', true),
+    },
+    {
+      label: 'Open State Folder (~/.cloma)',
+      click: () => {
+        shell.openPath(path.join(os.homedir(), '.cloma'));
+      },
+    },
     {
       label: 'Open Debug Log',
       click: () => {
@@ -404,6 +497,7 @@ ipcMain.on('renderer-error', (_event, msg) => debug(`renderer ERROR: ${msg}`));
 
 ipcMain.handle('list-sandboxes', async () => {
   const { sandboxes, error } = await listSandboxes();
+  if (!error) updateTrayTitle(sandboxes);
   return { sandboxes, error };
 });
 
@@ -417,17 +511,275 @@ ipcMain.handle('check-prereqs', async () => {
 
 ipcMain.handle('start-sandbox', async (event, name) => {
   const res = await startSandbox(name);
-  return { ok: res.code === 0, error: res.stderr || res.stdout };
+  return { ok: res.code === 0, error: (res.stderr || res.stdout || '').trim() };
 });
 
 ipcMain.handle('stop-sandbox', async (event, name) => {
   const res = await stopSandbox(name);
-  return { ok: res.code === 0, error: res.stderr || res.stdout };
+  return { ok: res.code === 0, error: (res.stderr || res.stdout || '').trim() };
 });
 
-ipcMain.handle('delete-sandbox', async (event, name, force) => {
-  const res = await removeSandbox(name, force);
-  return { ok: res.code === 0, error: res.stderr || res.stdout };
+ipcMain.handle('restart-sandbox', async (event, name) => {
+  const res = await restartSandbox(name);
+  return { ok: res.code === 0, error: (res.stderr || res.stdout || '').trim() };
+});
+
+ipcMain.handle('delete-sandbox', async (event, name) => {
+  const res = await removeSandbox(name);
+  return { ok: res.code === 0, error: (res.stderr || res.stdout || '').trim() };
+});
+
+ipcMain.handle('bulk-start', async (event, names) => bulkSandboxAction('start', names));
+ipcMain.handle('bulk-stop', async (event, names) => bulkSandboxAction('stop', names));
+ipcMain.handle('bulk-restart', async (event, names) => bulkSandboxAction('restart', names));
+ipcMain.handle('bulk-delete', async (event, names) => bulkDelete(names));
+
+ipcMain.handle('get-usage', async (event, names) => {
+  const args = ['usage', '--json'];
+  if (Array.isArray(names) && names.length) args.push(...names);
+  const res = await cloma(args, { timeout: 30000 });
+  if (res.code !== 0) {
+    return { usage: [], error: (res.stderr || res.stdout || 'failed to read usage').trim() };
+  }
+  try {
+    const data = parseClomaJSON(res.stdout);
+    return { usage: Array.isArray(data.usage) ? data.usage : [], error: null };
+  } catch (e) {
+    return { usage: [], error: 'failed to parse usage output: ' + e.message };
+  }
+});
+
+// Accept only the retention values the app produces. This keeps arbitrary
+// user input out of the CLI argument list.
+function safeOlderThan(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  return /^(?:\d+(?:\.\d+)?[dw]|\d+[smh])$/.test(text) ? text : '';
+}
+
+ipcMain.handle('scan-dangling', async (event, olderThan) => {
+  const args = ['prune', '--json'];
+  const retention = safeOlderThan(olderThan);
+  if (retention) args.push('--older-than', retention);
+  const res = await cloma(args, { timeout: 120000 });
+  if (res.code !== 0) {
+    return { report: null, error: (res.stderr || res.stdout || 'scan failed').trim() };
+  }
+  try {
+    const data = parseClomaJSON(res.stdout);
+    return { report: data.report || null, error: null };
+  } catch (e) {
+    return { report: null, error: 'failed to parse scan output: ' + e.message };
+  }
+});
+
+ipcMain.handle('clean-dangling', async (event, kinds, olderThan) => {
+  const flagFor = {
+    registry: '--registry',
+    workspace: '--workspaces',
+    tmpfs: '--tmpfs',
+    vm: '--vm',
+  };
+  const flags = (Array.isArray(kinds) ? kinds : []).map((kind) => flagFor[kind]).filter(Boolean);
+  if (flags.length === 0) return { report: null, result: null, error: 'no categories selected' };
+
+  const args = ['prune', '--json', '--force', ...flags];
+  const retention = safeOlderThan(olderThan);
+  if (retention) args.push('--older-than', retention);
+
+  const res = await cloma(args, { timeout: 180000 });
+  let data = null;
+  try { data = parseClomaJSON(res.stdout); } catch (e) { /* handled below */ }
+  if (!data) {
+    return { report: null, result: null, error: (res.stderr || res.stdout || 'cleanup failed').trim() };
+  }
+  return {
+    report: data.report || null,
+    result: data.result || null,
+    error: res.code === 0 ? null : (res.stderr || 'some leftover items could not be removed').trim(),
+  };
+});
+
+// ---- Network policy and ports ------------------------------------------------
+
+function intListArg(values) {
+  return (Array.isArray(values) ? values : [])
+    .map((value) => Number(value))
+    .filter((value) => Number.isInteger(value) && value >= 1 && value <= 65535)
+    .join(',');
+}
+
+function stringListArg(values) {
+  return (Array.isArray(values) ? values : [])
+    .map((value) => String(value || '').trim())
+    .filter(Boolean)
+    .join(',');
+}
+
+ipcMain.handle('set-policy', async (event, name, policy) => {
+  if (!name) return { ok: false, error: 'no sandbox name given' };
+  const args = ['policy', 'set', '--json', '--name', String(name)];
+  const p = policy || {};
+  const allowPorts = intListArg(p.allowPorts);
+  const allowDomains = stringListArg(p.allowDomains);
+  const blockPorts = intListArg(p.blockPorts);
+  const blockDomains = stringListArg(p.blockDomains);
+
+  if (allowPorts) args.push('--allow-ports', allowPorts);
+  if (allowDomains) args.push('--allow-domains', allowDomains);
+  if (blockPorts) args.push('--block-ports', blockPorts);
+  if (blockDomains) args.push('--block-domains', blockDomains);
+
+  const res = await cloma(args, { timeout: 30000 });
+  let data = null;
+  try { data = parseClomaJSON(res.stdout); } catch (e) { /* handled below */ }
+  if (!data) {
+    return { ok: false, error: (res.stderr || res.stdout || 'failed to set network policy').trim() };
+  }
+  return {
+    ok: res.code === 0,
+    policy: data.effective || data.policy || null,
+    warnings: Array.isArray(data.warnings) ? data.warnings : [],
+    applied: !!data.applied,
+    error: res.code === 0 ? null : (res.stderr || 'failed to set network policy').trim(),
+  };
+});
+
+ipcMain.handle('publish-port', async (event, mapping) => {
+  const m = mapping || {};
+  const hostPort = Number(m.hostPort);
+  const sandboxPort = Number(m.sandboxPort);
+  const protocol = String(m.protocol || 'tcp4');
+  if (!m.name) return { ok: false, error: 'no sandbox name given' };
+  const args = [
+    'ports', 'publish', '--json',
+    '--name', String(m.name),
+    '--host', String(hostPort),
+    '--sandbox', String(sandboxPort),
+    '--protocol', protocol,
+  ];
+  const res = await cloma(args, { timeout: 30000 });
+  let data = null;
+  try { data = parseClomaJSON(res.stdout); } catch (e) { /* handled below */ }
+  if (!data) {
+    return { ok: false, error: (res.stderr || res.stdout || 'failed to publish port').trim() };
+  }
+  return { ok: res.code === 0, port: data.port || null, error: res.code === 0 ? null : (res.stderr || '').trim() };
+});
+
+ipcMain.handle('unpublish-port', async (event, mapping) => {
+  const m = mapping || {};
+  if (!m.name) return { ok: false, error: 'no sandbox name given' };
+  const args = [
+    'ports', 'unpublish', '--json',
+    '--name', String(m.name),
+    '--host', String(Number(m.hostPort)),
+    '--sandbox', String(Number(m.sandboxPort)),
+    '--protocol', String(m.protocol || 'tcp4'),
+  ];
+  const res = await cloma(args, { timeout: 30000 });
+  return { ok: res.code === 0, error: res.code === 0 ? null : (res.stderr || res.stdout || '').trim() };
+});
+
+// ---- Update check, notifications and log export -----------------------------
+
+ipcMain.handle('check-updates', async () => {
+  const res = await cloma(['update', '--check', '--json'], { timeout: 30000 });
+  if (res.code !== 0) {
+    return { info: null, error: (res.stderr || res.stdout || 'update check failed').trim() };
+  }
+  try {
+    return { info: parseClomaJSON(res.stdout), error: null };
+  } catch (e) {
+    return { info: null, error: 'failed to parse update check: ' + e.message };
+  }
+});
+
+const activeNotifications = new Set();
+
+ipcMain.handle('notify', async (event, payload) => {
+  if (!Notification.isSupported()) return { ok: false, error: 'notifications are not supported' };
+  const title = String((payload && payload.title) || 'cloma');
+  const body = String((payload && payload.body) || '');
+  try {
+    const notification = new Notification({ title, body, silent: false });
+    activeNotifications.add(notification);
+    notification.on('close', () => activeNotifications.delete(notification));
+    notification.on('failed', () => activeNotifications.delete(notification));
+    notification.show();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  }
+});
+
+ipcMain.handle('save-log', async (event, payload) => {
+  const text = payload && typeof payload.text === 'string' ? payload.text : '';
+  const name = String((payload && payload.name) || 'sandbox').replace(/[^A-Za-z0-9._-]+/g, '-');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const parent = BrowserWindow.fromWebContents(event.sender) || window || undefined;
+  const options = {
+    title: 'Save sandbox log',
+    defaultPath: path.join(app.getPath('downloads'), `${name}-${stamp}.log`),
+    filters: [{ name: 'Log files', extensions: ['log', 'txt'] }],
+  };
+  try {
+    const result = parent
+      ? await dialog.showSaveDialog(parent, options)
+      : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    await fs.promises.writeFile(result.filePath, text, 'utf8');
+    return { ok: true, path: result.filePath };
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  }
+});
+
+ipcMain.handle('open-external', async (event, target) => {
+  let url;
+  try {
+    url = new URL(String(target || ''));
+  } catch (e) {
+    return { ok: false, error: 'invalid URL' };
+  }
+  if (url.protocol !== 'https:' || url.hostname !== 'github.com') {
+    return { ok: false, error: 'only https://github.com links are allowed' };
+  }
+  await shell.openExternal(url.toString());
+  return { ok: true };
+});
+
+ipcMain.handle('app-info', async () => {
+  let clomaInfo = null;
+  try {
+    const res = await cloma(['version', '--json'], { timeout: 10000 });
+    if (res.code === 0) clomaInfo = parseClomaJSON(res.stdout);
+  } catch (e) { /* version info is best-effort */ }
+  const sb = sandboxBin();
+  return {
+    appVersion: app.getVersion(),
+    cloma: clomaInfo,
+    stateDir: path.join(os.homedir(), '.cloma'),
+    logFile: LOG_FILE,
+    backend: sb.prefix.length ? `${sb.bin} ${sb.prefix.join(' ')}` : sb.bin,
+  };
+});
+
+ipcMain.handle('open-path', async (event, target) => {
+  if (!target) return { ok: false, error: 'no path given' };
+  const err = await shell.openPath(String(target));
+  return { ok: !err, error: err || null };
+});
+
+ipcMain.handle('reveal-path', async (event, target) => {
+  if (!target) return { ok: false, error: 'no path given' };
+  shell.showItemInFolder(String(target));
+  return { ok: true, error: null };
+});
+
+ipcMain.handle('hide-window', async () => {
+  hideWindow();
+  return { ok: true };
 });
 
 ipcMain.handle('open-logs', async (event, name) => {
@@ -437,14 +789,19 @@ ipcMain.handle('open-logs', async (event, name) => {
 
 ipcMain.handle('refresh', async () => {
   const { sandboxes, error } = await listSandboxes();
+  if (!error) updateTrayTitle(sandboxes);
   return { sandboxes, error };
 });
 
 ipcMain.handle('open-terminal', async (event, name) => {
-  // Open a terminal running `cloma shell <name>` via macOS `open`.
-  const script = `tell application "Terminal" to do script "cloma shell ${name.replace(/"/g, '\\"')}"`;
+  // Open Terminal running `cloma shell <name>`. Use the resolved binary path
+  // because Terminal's login environment may not include /usr/local/bin or
+  // ~/.local/bin. Escape the AppleScript string's quotes and backslashes.
+  const safeBin = clomaBin().replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const safeName = String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const script = `tell application "Terminal" to do script "${safeBin} shell ${safeName}"`;
   const res = await runCmd('osascript', ['-e', script]);
-  return { ok: res.code === 0, error: res.stderr };
+  return { ok: res.code === 0, error: (res.stderr || res.stdout || '').trim() };
 });
 
 // ---- Log windows ----
@@ -461,8 +818,10 @@ function openLogWindow(name) {
   }
 
   const logWin = new BrowserWindow({
-    width: 800,
-    height: 500,
+    width: 880,
+    height: 560,
+    minWidth: 640,
+    minHeight: 320,
     title: `Logs — ${name}`,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -539,20 +898,33 @@ app.whenReady().then(() => {
   createTray();
   createWindow();
 
-  // Refresh periodically in the background.
+  // Refresh periodically in the background. While the popover is visible the
+  // renderer gets a fresh list every 5s. While hidden we still refresh the tray
+  // status counter, but only every 25s to avoid needless CLI work.
+  let lastTrayRefresh = 0;
   setInterval(async () => {
-    if (window && window.isVisible()) {
-      const { sandboxes, error } = await listSandboxes();
-      if (window && window.webContents) {
-        window.webContents.send('sandboxes-updated', { sandboxes, error });
-      }
+    const visible = !!(window && window.isVisible());
+    const now = Date.now();
+    if (!visible && now - lastTrayRefresh < 25000) return;
+    lastTrayRefresh = now;
+
+    const { sandboxes, error } = await listSandboxes();
+    if (!error) updateTrayTitle(sandboxes);
+    if (visible && window && window.webContents) {
+      // The renderer keeps its last known list when an error arrives with no
+      // sandboxes, so this surfaces the failure without blanking the panel.
+      window.webContents.send('sandboxes-updated', { sandboxes, error });
     }
   }, 5000);
 });
 
-app.on('window-all-closed', (e) => {
-  // Prevent quitting when all windows are closed — we live in the tray.
-  e.preventDefault();
+app.on('activate', () => {
+  // Clicking the dock icon (or Cmd-tabbing back) reopens the popover.
+  if (app.isReady()) showWindow();
+});
+
+app.on('window-all-closed', () => {
+  // Stay alive in the menu bar when every window is closed.
 });
 
 app.on('before-quit', () => {

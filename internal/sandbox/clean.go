@@ -31,9 +31,21 @@ func Remove(sandboxName string) error {
 	if err != nil {
 		return CommandError("failed to remove sandbox "+sandboxName, err, output)
 	}
+	// Record cloma ownership before dropping the registry entry. The tombstone
+	// survives the registry and lets `cloma prune` prove that any Docker VM
+	// directory left behind belongs to cloma, rather than merely sharing the
+	// cloma- name prefix. If it cannot be written, keep the registry entry as
+	// the fallback ownership record.
+	tombstoneOK := true
+	if err := WriteTombstone(sandboxName); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: could not store cloma ownership tombstone: %v; keeping the registry entry as ownership proof\n", err)
+		tombstoneOK = false
+	}
 	// Clean up the workspace registry entry so a later create does not
 	// think the sandbox still exists with the old workspace.
-	_ = RemoveStoredWorkspace(sandboxName)
+	if tombstoneOK {
+		_ = RemoveStoredWorkspace(sandboxName)
+	}
 
 	// Best-effort tmpfs cleanup; a sandbox created with --tempfs keeps its
 	// in-memory mount on the host until the sandbox is removed.

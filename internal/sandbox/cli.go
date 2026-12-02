@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -46,6 +47,12 @@ func (b Backend) Args(args ...string) []string {
 // Command builds an *exec.Cmd for the given subcommand arguments.
 func (b Backend) Command(args ...string) *exec.Cmd {
 	return exec.Command(b.Binary, b.Args(args...)...)
+}
+
+// CommandContext builds an *exec.Cmd bound to ctx, so callers can bound a
+// hung CLI invocation.
+func (b Backend) CommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, b.Binary, b.Args(args...)...)
 }
 
 // Command builds an *exec.Cmd against the auto-detected backend.

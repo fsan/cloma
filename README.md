@@ -93,6 +93,19 @@ cloma --model glm-5:cloud
 # List all managed sandboxes
 cloma list
 
+# Show live CPU, memory and disk usage
+cloma usage
+
+# Restart a sandbox
+cloma restart cloma-demo
+
+# Edit a sandbox network policy or publish a port
+cloma policy set --name cloma-demo --allow-ports 3000
+cloma ports publish --name cloma-demo --host 8080 --sandbox 3000
+
+# Find and reclaim leftover folders from deleted sandboxes
+cloma prune
+
 # Run health checks
 cloma doctor
 
@@ -110,8 +123,48 @@ cloma update
 ## Menu Bar App (macOS)
 
 cloma ships with an optional Electron app that lives in the macOS
-menu bar. It shows all cloma-managed sandboxes and lets you **start**, **stop**,
-view **logs**, **delete**, and **force-delete** them without opening a terminal.
+menu bar. It shows all cloma-managed sandboxes and lets you manage them
+without opening a terminal:
+
+- **Overview** — running count plus live CPU, memory and disk usage sampled
+  from inside each running sandbox, with sparklines of recent samples.
+- **Search and filters** — quick status filters, full-text search across
+  names, workspaces, agents, templates and network policy entries.
+- **Sort and group** — by status, name, creation time, CPU usage or idle time;
+  group by workspace, agent or template.
+- **Bulk actions** — select several sandboxes (click, ⌘-click, shift-click for
+  a range) and start, stop, restart or delete them in one step.
+- **Quick actions** — start all stopped, stop all running, or restart all
+  running sandboxes from the header menu.
+- **Details** — expand a sandbox to see its workspace, agent, template hash,
+  creation time, last-used time, network policy, published ports, load average,
+  process count and usage history.
+- **Usage alerts** — optional macOS notifications when a sandbox stays above
+  85% CPU or 90% memory.
+- **Idle prompt** — stopped sandboxes unused for 30+ days are summarized in a
+  dismissible banner with a one-click Review action.
+- **Network policy editor** — edit allowed/blocked host ports and domains; the
+  previous rules are revoked before the new policy is applied.
+- **Port publishing** — map a host loopback port to a sandbox port and remove
+  mappings from the details panel.
+- **Lifecycle actions** — start, stop, restart, stream logs, open a shell,
+  reveal the workspace in Finder, or delete safely through `cloma clean`.
+- **Cleanup tab** — scan `~/.cloma` and Docker's sandbox VM state for orphaned
+  metadata, scratch workspaces, `--tempfs` folders and VM directories. Expand
+  any category to inspect its exact items, sizes, age, ownership evidence and
+  reveal paths in Finder. A retention selector limits results to items
+  untouched for 7, 30 or 90 days; the scan is always a dry run and deletion
+  requires confirmation. Docker VM folders are only cleanable when cloma's
+  registry or ownership tombstone proves they belong to cloma; unverified
+  `cloma-*` VM folders are listed with their size but never deleted.
+- **Log window** — search and highlight, show only matching lines, cap the
+  retained line count, copy, and export the visible log to a file.
+- **Menu bar counter** — the tray icon shows how many sandboxes are running.
+- **Update check** — check the latest cloma release from the header menu and
+  open the releases page when an update is available.
+
+Everything delegates to the `cloma` CLI, so removal also clears cloma's
+registry entry and any `--tempfs` workspace instead of leaving leftovers.
 
 ### Building and installing
 
@@ -967,8 +1020,8 @@ mount on Linux; it is ignored by the `/tmp` fallback.
 ### `cloma list`
 
 List all cloma-managed sandboxes. The output includes the sandbox name,
-status, agent, template layer, creation time, network policy, and workspace
-path.
+status, agent, template layer, creation time, last-used time, network policy,
+workspace path, and (in JSON) published ports.
 
 ```bash
 # Human-readable output
@@ -998,7 +1051,7 @@ cloma shell --workspace ~/myproject
 
 ### `cloma stop`
 
-Stop a running sandbox.
+Stop one or more running sandboxes.
 
 ```bash
 # Stop current workspace's sandbox
@@ -1006,11 +1059,21 @@ cloma stop
 
 # Stop specific workspace's sandbox
 cloma stop --workspace ~/myproject
+
+# Stop several sandboxes by name
+cloma stop cloma-a cloma-b
+
+# Stop every running cloma-managed sandbox
+cloma stop --all
 ```
 
 ### `cloma clean`
 
-Remove a sandbox completely (stops and removes).
+Remove one or more sandboxes completely (stops and removes them, clears cloma
+metadata, and unmounts any `--tempfs` workspace). Before dropping the registry
+entry, `cloma clean` writes a small ownership tombstone to
+`~/.cloma/tombstones/<name>.json`; `cloma prune` uses it to prove that leftover
+Docker VM state belongs to cloma.
 
 ```bash
 # Remove with confirmation
@@ -1024,7 +1087,175 @@ cloma clean --workspace ~/myproject
 
 # Remove by sandbox name directly (bypasses name generation from workspace)
 cloma clean --name cloma-myproject-a1b2c3d4
+
+# Remove several sandboxes in sequence
+cloma clean --force cloma-a cloma-b
 ```
+
+### `cloma start`
+
+Start one or more stopped sandboxes without launching an agent.
+
+```bash
+# Start a sandbox by name or label
+cloma start cloma-myproject-a1b2c3d4
+cloma start instance1
+
+# Start every cloma-managed sandbox
+cloma start --all
+```
+
+### `cloma usage`
+
+Show live resource usage for running sandboxes. CPU is sampled from
+`/proc/stat`, memory from `/proc/meminfo`, and disk usage from `df` inside
+each sandbox. Stopped sandboxes are listed without measurements because
+sampling them would start them.
+
+```bash
+# Every cloma-managed sandbox
+cloma usage
+
+# Specific sandboxes
+cloma usage cloma-myproject-a1b2c3d4 cloma-demo
+
+# JSON for the menu bar app or scripts
+cloma usage --json
+```
+
+`cloma usage` is aliased as `cloma stats`.
+
+### `cloma restart`
+
+Restart sandboxes without launching an agent. Running sandboxes are stopped and
+started again; stopped sandboxes are simply started. Published ports and
+network policy rules are preserved by the backend.
+
+```bash
+cloma restart cloma-myproject-a1b2c3d4
+cloma restart cloma-a cloma-b
+cloma restart --all
+```
+
+### `cloma policy`
+
+Inspect or replace a sandbox's effective network policy. Changes are applied to
+the sandbox immediately and recorded so the next launch reuses them. Rules that
+are removed from the policy are revoked before the new set is applied; the sbx
+backend supports this, while the legacy plugin may require recreating the
+sandbox for a removal to take full effect (warnings are printed).
+
+```bash
+# Show the recorded policy
+cloma policy show --name cloma-demo
+
+# Allow host ports 3000 and 8080 and one domain, and block a domain
+cloma policy set --name cloma-demo \
+  --allow-ports 3000,8080 \
+  --allow-domains api.github.com \
+  --block-domains ads.example.com
+
+# Reset to the default policy (only the Ollama host port)
+cloma policy set --name cloma-demo
+
+# Record without contacting the sandbox; additions apply on the next launch
+cloma policy set --name cloma-demo --allow-ports 3000 --no-apply
+```
+
+`--no-apply` is for storing a policy when the sandbox CLI is unavailable or the
+sandbox does not exist yet. Additions apply on the next launch; because a run
+cannot know which rules were removed, a removal may require recreating the
+sandbox to take full effect.
+
+### `cloma ports`
+
+Publish host loopback ports for a sandbox using `sbx port publish`, list the
+recorded mappings, and remove them. The service inside the sandbox must listen
+on `0.0.0.0` (not `127.0.0.1`). Mappings persist across restarts and are cleared
+when the sandbox is removed.
+
+```bash
+cloma ports list
+cloma ports list --name cloma-demo --json
+
+# 127.0.0.1:8080 -> sandbox port 3000/tcp4
+cloma ports publish --name cloma-demo --host 8080 --sandbox 3000
+cloma ports publish --name cloma-demo --host 5353 --sandbox 53 --protocol udp
+
+cloma ports unpublish --name cloma-demo --host 8080 --sandbox 3000
+```
+
+### `cloma prune`
+
+Find data that belongs to sandboxes which no longer exist, then optionally
+remove it. `cloma prune` inspects only; pass `--force` with one or more
+categories (or `--all`) to delete.
+
+| Category | Location | What it is |
+| --- | --- | --- |
+| `registry` | `~/.cloma/sandboxes` | Sandbox metadata for a sandbox that is gone |
+| `workspaces` | `~/.cloma/workspaces` | Scratch workspaces created by runs without `--workspace` |
+| `tmpfs` | `~/.cloma/tmpfs`, `/tmp/cloma-*` | `--tempfs` mounts and fallback directories |
+| `vm` | `~/.docker/sandboxes/vm` | Docker VM state **proven cloma-owned** by a registry entry or tombstone |
+| `vm-unverified` | `~/.docker/sandboxes/vm` | `cloma-*` VM directories with no cloma ownership record — reported but **never deleted** |
+
+```bash
+# Inspect everything and show reclaimable space
+cloma prune
+
+# Machine-readable report (the menu bar app uses this)
+cloma prune --json
+
+# Remove every leftover category
+cloma prune --force --all
+
+# Remove only scratch workspaces and ephemeral workspaces
+cloma prune --force --workspaces --tmpfs
+
+# Retention policy: only items untouched for 30+ days (dry run first)
+cloma prune --older-than 30d
+cloma prune --force --workspaces --older-than 30d
+```
+
+Safety rules:
+
+- A path is only flagged when no sandbox reported by the sandbox CLI
+  references it.
+- Only cloma-managed paths (`cloma-*` entries inside cloma's own
+  directories) are considered.
+- If the sandbox CLI cannot be listed, `cloma prune` refuses to guess and
+  exits with an error.
+- Workspaces are never deleted without an explicit `--force` and category
+  selection. They may still contain files created inside a sandbox.
+- `--older-than` compares against the newest modification time found under the
+  item (or the registry file's mtime). Items with no usable timestamp are
+  excluded when a retention filter is set, so an unknown age is never deleted.
+- Reported sizes are **allocated disk blocks**, not logical file length.
+  Docker's `Docker.raw` VM images are sparse, so this avoids overstating the
+  space that deleting an item would actually return.
+
+#### How Docker VM state ownership is proven
+
+`cloma-` in a Docker VM directory name is not proof that cloma created it, so
+VM cleanup requires one of these records:
+
+1. **A cloma registry entry** for the name (`~/.cloma/sandboxes/<name>`), even
+   if the sandbox itself no longer exists. This survives a removal performed
+   with `sbx rm` outside cloma.
+2. **A cloma ownership tombstone** (`~/.cloma/tombstones/<name>.json`), written
+   by `cloma clean` before it drops the registry entry. It records the
+   workspace, agent, creation time and removal time. If the tombstone cannot be
+   written, cloma keeps the registry entry instead as the fallback proof.
+
+A `cloma-*` VM directory with neither record is reported as
+`vm-unverified` with its path and size, but it is excluded from
+`reclaimable_bytes` (and counted separately in `unverified_bytes`), and is
+**never deleted** — not by `--vm`, `--all`, `--force`, or the menu bar app's
+Clean action. Inspect those directories with Docker's sandbox tooling before
+removing them manually.
+
+Only the legacy Docker Desktop path `~/.docker/sandboxes/vm` is scanned. The
+newer standalone `sbx` CLI stores state elsewhere and is not touched.
 
 ### `cloma doctor`
 
@@ -1081,6 +1312,9 @@ cloma update
 
 # Only report the latest available tag without installing
 cloma update --check
+
+# Machine-readable check (the menu bar app uses this)
+cloma update --check --json
 
 # Install a specific tag instead of the latest
 cloma update --version v0.1.0

@@ -104,6 +104,11 @@ func runShell(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("sandbox does not exist: %s\nHint: Run 'cloma run' first to create the sandbox", sandboxName)
 	}
 
+	// Opening a shell counts as using the sandbox.
+	if err := sandbox.TouchSandbox(sandboxName); err != nil && verbose > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: could not record last-used time: %v\n", err)
+	}
+
 	// Check if running, start if needed
 	isRunning, err := sandbox.IsRunning(sandboxName)
 	if err != nil {

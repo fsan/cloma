@@ -7,62 +7,357 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div id="app">
-    <header class="header">
-      <div class="title">
-        <span class="logo">C</span>
-        <span class="name">cloma</span>
+  <div id="app" class="app">
+    <header class="titlebar">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">c</span>
+        <div class="brand-text">
+          <span class="brand-name">cloma</span>
+          <span class="brand-sub">sandbox manager</span>
+        </div>
       </div>
-      <button id="refresh-btn" class="icon-btn" title="Refresh">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
-      </button>
+      <div class="titlebar-actions">
+        <button id="refresh-btn" class="icon-btn" title="Refresh (⌘R)" aria-label="Refresh">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+        </button>
+        <button id="menu-btn" class="icon-btn" title="More" aria-label="More">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg>
+        </button>
+      </div>
     </header>
+
+    <nav class="tabs" aria-label="Sections">
+      <button class="tab active" data-tab="sandboxes" id="tab-sandboxes-btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>Sandboxes</span>
+        <span class="tab-badge" id="tab-count">0</span>
+      </button>
+      <button class="tab" data-tab="cleanup" id="tab-cleanup-btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+        <span>Cleanup</span>
+        <span class="tab-badge accent hidden" id="cleanup-badge">0</span>
+      </button>
+    </nav>
 
     <div id="prereqs" class="prereqs hidden">
       <div id="prereq-cloma" class="prereq-row">
         <span class="dot dot-warn"></span>
-        <span>cloma CLI not found</span>
+        <span class="prereq-text">cloma CLI not found</span>
       </div>
       <div id="prereq-docker" class="prereq-row">
         <span class="dot dot-warn"></span>
-        <span>sandbox CLI not found</span>
+        <span class="prereq-text">sandbox CLI not found</span>
       </div>
     </div>
 
-    <div id="error-banner" class="error-banner hidden"></div>
-
-    <div id="loading" class="loading">Loading sandboxes…</div>
-
-    <div id="controls" class="controls hidden">
-      <div class="control-group">
-        <label for="group-by">Group</label>
-        <select id="group-by" class="select">
-          <option value="none">None</option>
-          <option value="workspace">Workspace</option>
-          <option value="agent">Agent</option>
-          <option value="template">Template</option>
-        </select>
-      </div>
-      <div class="control-group">
-        <label for="sort-by">Sort</label>
-        <select id="sort-by" class="select">
-          <option value="name">Name</option>
-          <option value="created">Creation</option>
-        </select>
-      </div>
+    <div id="error-banner" class="error-banner hidden" role="alert">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+      <span id="error-text"></span>
+      <button id="error-dismiss" class="icon-btn tiny" aria-label="Dismiss error">×</button>
     </div>
 
-    <ul id="sandbox-list" class="sandbox-list"></ul>
+    <!-- ============ Sandboxes ============ -->
+    <main id="panel-sandboxes" class="panel">
+      <section class="summary-bar" id="summary-bar" aria-label="Overview">
+        <div class="summary-item">
+          <div class="summary-top">
+            <span class="summary-value" id="stat-running">–</span>
+            <span class="summary-label">running</span>
+          </div>
+          <div class="summary-sub" id="stat-running-sub">of 0 sandboxes</div>
+          <div class="meter"><span id="stat-running-meter"></span></div>
+          <svg class="sparkline" id="spark-running" viewBox="0 0 100 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+        <div class="summary-item">
+          <div class="summary-top">
+            <span class="summary-value" id="stat-cpu">–</span>
+            <span class="summary-label">cpu</span>
+          </div>
+          <div class="summary-sub" id="stat-cpu-sub">no live metrics</div>
+          <div class="meter"><span id="stat-cpu-meter"></span></div>
+          <svg class="sparkline" id="spark-cpu" viewBox="0 0 100 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+        <div class="summary-item">
+          <div class="summary-top">
+            <span class="summary-value" id="stat-mem">–</span>
+            <span class="summary-label">memory</span>
+          </div>
+          <div class="summary-sub" id="stat-mem-sub">no live metrics</div>
+          <div class="meter"><span id="stat-mem-meter"></span></div>
+          <svg class="sparkline" id="spark-mem" viewBox="0 0 100 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+        <div class="summary-item">
+          <div class="summary-top">
+            <span class="summary-value" id="stat-disk">–</span>
+            <span class="summary-label">disk</span>
+          </div>
+          <div class="summary-sub" id="stat-disk-sub">no live metrics</div>
+          <div class="meter"><span id="stat-disk-meter"></span></div>
+          <svg class="sparkline" id="spark-disk" viewBox="0 0 100 16" preserveAspectRatio="none" aria-hidden="true"></svg>
+        </div>
+      </section>
 
-    <div id="empty" class="empty hidden">
-      <p>No cloma-managed sandboxes.</p>
-      <p class="muted">Run <code>cloma run</code> to create one.</p>
-    </div>
+      <div class="toolbar">
+        <div class="search-field">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="search" type="text" placeholder="Search sandboxes, agents, workspaces…" autocomplete="off" spellcheck="false" aria-label="Search sandboxes" />
+          <kbd>/</kbd>
+        </div>
+        <button id="view-btn" class="btn btn-ghost" title="View options" aria-label="View options">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>
+        </button>
+      </div>
+
+      <div class="filter-row">
+        <div class="segmented" id="filter-chips" role="tablist" aria-label="Filter by status">
+          <button class="seg active" data-filter="all">All <span id="chip-all">0</span></button>
+          <button class="seg" data-filter="running">Running <span id="chip-running">0</span></button>
+          <button class="seg" data-filter="stopped">Stopped <span id="chip-stopped">0</span></button>
+        </div>
+        <div class="view-hint" id="view-hint">Name</div>
+      </div>
+
+      <div id="stale-banner" class="stale-banner hidden">
+        <span class="stale-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </span>
+        <div class="stale-copy">
+          <strong id="stale-title">Idle sandboxes</strong>
+          <span id="stale-sub">No recent activity</span>
+        </div>
+        <button id="stale-review" class="btn btn-sm btn-ghost">Review</button>
+        <button id="stale-dismiss" class="icon-btn tiny" title="Dismiss for today" aria-label="Dismiss">×</button>
+      </div>
+
+      <div id="bulk-bar" class="bulk-bar hidden">
+        <span class="bulk-count" id="bulk-count">0 selected</span>
+        <div class="bulk-actions">
+          <button class="btn btn-ghost btn-sm" data-bulk="start">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            Start
+          </button>
+          <button class="btn btn-ghost btn-sm" data-bulk="stop">
+            <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+            Stop
+          </button>
+          <button class="btn btn-ghost btn-sm" data-bulk="restart">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            Restart
+          </button>
+          <button class="btn btn-ghost btn-sm danger" data-bulk="delete">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            Delete
+          </button>
+          <button class="btn btn-ghost btn-sm" id="bulk-clear">Clear</button>
+        </div>
+      </div>
+
+      <div class="list-wrap">
+        <div class="list-meta">
+          <label class="mini-check">
+            <input type="checkbox" id="select-all" aria-label="Select all visible sandboxes" />
+            <span>Select all</span>
+          </label>
+          <span class="list-count" id="list-count"></span>
+        </div>
+        <ul id="sandbox-list" class="sandbox-list" aria-live="polite"></ul>
+
+        <div id="loading" class="centered-state">
+          <div class="spinner"></div>
+          <p>Loading sandboxes…</p>
+        </div>
+
+        <div id="empty" class="centered-state hidden">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>
+          </div>
+          <p id="empty-title">No sandboxes yet</p>
+          <p class="muted" id="empty-hint">Run <code>cloma run</code> to create one.</p>
+          <button id="empty-action" class="btn btn-primary hidden">Clear filters</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- ============ Cleanup ============ -->
+    <main id="panel-cleanup" class="panel hidden">
+      <div class="cleanup-scroll" id="cleanup-scroll">
+        <section class="cleanup-intro" id="cleanup-intro">
+          <div class="intro-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </div>
+          <div class="intro-copy">
+            <h2>Leftover data</h2>
+            <p>Sandbox metadata, scratch workspaces, ephemeral <code>--tempfs</code> folders and VM state can outlive a sandbox. Scan to see what is no longer referenced and reclaim the space.</p>
+            <p>Docker VM folders are only cleaned when cloma's registry or ownership record proves they belong to cloma. Unverified folders are reported but never deleted.</p>
+            <p class="intro-note" id="state-dir-note" title="Open the cloma state folder"></p>
+          </div>
+        </section>
+
+        <div class="cleanup-actions-top" id="cleanup-actions-top">
+          <button id="scan-btn" class="btn btn-primary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+            Scan for leftovers
+          </button>
+          <button id="retention-btn" class="btn btn-ghost btn-sm" title="Only include items untouched for this long">Retention: Any age</button>
+          <button id="open-state-btn" class="btn btn-ghost btn-sm">Open state folder</button>
+        </div>
+
+        <div id="cleanup-loading" class="cleanup-loading hidden">
+          <div class="spinner"></div>
+          <p>Scanning <span id="cleanup-scan-dir">cloma state</span>…</p>
+          <p class="muted">Large workspaces can take a few seconds to size.</p>
+        </div>
+
+        <div id="cleanup-error" class="cleanup-error hidden">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+          <span id="cleanup-error-text"></span>
+        </div>
+
+        <div id="cleanup-result" class="hidden">
+          <section class="reclaim-card">
+            <div class="reclaim-head">
+              <div>
+                <span class="reclaim-label">Reclaimable space</span>
+                <div class="reclaim-value" id="reclaim-value">0 B</div>
+                <span class="reclaim-sub" id="reclaim-sub">0 items across 0 categories</span>
+              </div>
+              <button id="rescan-btn" class="icon-btn" title="Rescan" aria-label="Rescan">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+              </button>
+            </div>
+            <div class="category-list" id="category-list"></div>
+            <div class="reclaim-actions">
+              <button id="clean-btn" class="btn btn-danger-solid" disabled>Clean selected</button>
+              <button id="retention-result-btn" class="btn btn-ghost btn-sm" title="Only include items untouched for this long">Retention: Any age</button>
+              <span class="muted" id="clean-selection-hint">Select a category to clean</span>
+            </div>
+          </section>
+
+          <div id="cleanup-empty" class="centered-state hidden">
+            <div class="empty-icon success">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+            </div>
+            <p>Everything is accounted for</p>
+            <p class="muted">No leftover sandbox data was found.</p>
+          </div>
+        </div>
+
+        <div id="cleanup-placeholder" class="centered-state">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>
+          </div>
+          <p>Nothing scanned yet</p>
+          <p class="muted">Run a scan to inspect cloma's state directory.</p>
+        </div>
+      </div>
+    </main>
 
     <footer class="footer">
-      <span class="muted" id="last-updated"></span>
+      <div class="footer-left">
+        <span class="dot dot-ok" id="footer-dot"></span>
+        <span id="last-updated">Ready</span>
+      </div>
+      <button class="footer-meta" id="version-btn" title="About cloma">cloma</button>
     </footer>
   </div>
+
+  <!-- Anchored popover menu (header, view options, per-sandbox actions). -->
+  <div id="popover" class="popover hidden" role="menu"></div>
+
+  <!-- Network policy editor -->
+  <div id="policy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-form">
+      <div class="modal-head">
+        <h3 id="policy-title">Network policy</h3>
+        <button id="policy-close" class="icon-btn tiny" aria-label="Close">×</button>
+      </div>
+      <p class="form-hint">Host ports are reachable as <code>host.docker.internal:&lt;port&gt;</code>. Rules removed from the policy are revoked before the new set is applied.</p>
+      <div class="form-grid">
+        <div class="form-row">
+          <label class="form-field">
+            <span>Allow host ports</span>
+            <input id="policy-allow-ports" placeholder="3000, 8080" autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="form-field">
+            <span>Block host ports</span>
+            <input id="policy-block-ports" placeholder="9999" autocomplete="off" spellcheck="false" />
+          </label>
+        </div>
+        <div class="form-row">
+          <label class="form-field">
+            <span>Allow domains</span>
+            <textarea id="policy-allow-domains" rows="2" placeholder="api.github.com, registry.npmjs.org" spellcheck="false"></textarea>
+          </label>
+          <label class="form-field">
+            <span>Block domains</span>
+            <textarea id="policy-block-domains" rows="2" placeholder="ads.example.com" spellcheck="false"></textarea>
+          </label>
+        </div>
+      </div>
+      <div id="policy-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button id="policy-cancel" class="btn btn-ghost">Cancel</button>
+        <button id="policy-save" class="btn btn-primary">Save &amp; apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Port publisher -->
+  <div id="port-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-form">
+      <div class="modal-head">
+        <h3 id="port-title">Publish a port</h3>
+        <button id="port-close" class="icon-btn tiny" aria-label="Close">×</button>
+      </div>
+      <p class="form-hint">Binds a host loopback port to a port inside the sandbox. The service inside must listen on <code>0.0.0.0</code>, not <code>127.0.0.1</code>.</p>
+      <div class="form-grid">
+        <div class="form-row">
+          <label class="form-field">
+            <span>Host port</span>
+            <input id="port-host" type="number" min="1" max="65535" placeholder="8080" />
+          </label>
+          <label class="form-field">
+            <span>Sandbox port</span>
+            <input id="port-sandbox" type="number" min="1" max="65535" placeholder="3000" />
+          </label>
+        </div>
+        <div class="form-field">
+          <span>Protocol</span>
+          <div class="protocol-row" id="port-protocol-chips">
+            <button type="button" class="seg active" data-protocol="tcp4">tcp4</button>
+            <button type="button" class="seg" data-protocol="tcp">tcp</button>
+            <button type="button" class="seg" data-protocol="tcp6">tcp6</button>
+            <button type="button" class="seg" data-protocol="udp">udp</button>
+            <button type="button" class="seg" data-protocol="udp4">udp4</button>
+            <button type="button" class="seg" data-protocol="udp6">udp6</button>
+          </div>
+        </div>
+      </div>
+      <div id="port-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button id="port-cancel" class="btn btn-ghost">Cancel</button>
+        <button id="port-save" class="btn btn-primary">Publish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirmation / about modal. -->
+  <div id="modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modal-title">Confirm</h3>
+        <button id="modal-close" class="icon-btn tiny" aria-label="Close">×</button>
+      </div>
+      <p id="modal-message"></p>
+      <div id="modal-detail" class="modal-detail hidden"></div>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-ghost">Cancel</button>
+        <button id="modal-confirm" class="btn btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <script src="app.js"></script>
 </body>

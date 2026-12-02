@@ -22,6 +22,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -268,28 +269,30 @@ def get_app_version():
     return pkg.get("version", "0.1.0")
 
 
-def build(electron_version, cache_dir):
+def build(electron_version, cache_dir, out_root=None):
     version = get_app_version()
-    os.makedirs(DIST_DIR, exist_ok=True)
+    out_root = out_root or DIST_DIR
+    os.makedirs(out_root, exist_ok=True)
 
     # 1. Get Electron.app
     electron_app = get_electron(electron_version, cache_dir)
 
-    # 2. Determine output path
-    out_dir = os.path.join(DIST_DIR, f"mac-{ARCH}")
+    # 2. Determine output path. The bundle is assembled in a staging directory
+    # and swapped into place only after it is complete, so a failure never
+    # leaves a partially-built app at the final path.
+    out_dir = os.path.join(out_root, f"mac-{ARCH}")
     os.makedirs(out_dir, exist_ok=True)
     dest_app = os.path.join(out_dir, f"{APP_NAME}.app")
+    staging_app = os.path.join(out_dir, f"{APP_NAME}.app.build")
+    if os.path.exists(staging_app):
+        shutil.rmtree(staging_app)
 
-    # 3. Remove previous build
-    if os.path.exists(dest_app):
-        shutil.rmtree(dest_app)
-
-    # 4. Copy the entire Electron.app as our base
+    # 3. Copy the entire Electron.app as our base
     log(f"Copying Electron.app -> {dest_app}")
-    shutil.copytree(electron_app, dest_app, symlinks=True)
+    shutil.copytree(electron_app, staging_app, symlinks=True)
 
-    # 5. Replace Info.plist
-    contents_dir = os.path.join(dest_app, "Contents")
+    # 4. Replace Info.plist
+    contents_dir = os.path.join(staging_app, "Contents")
     make_info_plist(os.path.join(contents_dir, "Info.plist"), version)
 
     # 6. Replace the app icon
@@ -358,8 +361,46 @@ def build(electron_version, cache_dir):
     with open(os.path.join(app_resources, "package.json"), "w") as f:
         json.dump(pkg, f, indent=2)
 
+    install_bundle(staging_app, dest_app)
+
     log(f"\nBuilt: {dest_app}")
     return dest_app
+
+
+def install_bundle(staging_app, dest_app):
+    """Move the finished staging bundle into place.
+
+    Some macOS checkouts carry immutable flags on an existing bundle's files,
+    which makes shutil.rmtree fail even for the owner. In that case the old
+    bundle is renamed aside (only the parent directory needs to be writable)
+    so the new build can still be installed. Backups use a suffix that does
+    not match *.app, keeping build-app.sh's bundle lookup unambiguous.
+    """
+    if not os.path.exists(dest_app):
+        os.replace(staging_app, dest_app)
+        return
+
+    try:
+        shutil.rmtree(dest_app)
+        os.replace(staging_app, dest_app)
+        return
+    except PermissionError as exc:
+        log(f"Could not remove existing bundle ({exc}); moving it aside.")
+
+    backup = f"{dest_app}.old-{time.strftime('%Y%m%d-%H%M%S')}"
+    suffix = 1
+    while os.path.exists(backup):
+        backup = f"{dest_app}.old-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}"
+        suffix += 1
+
+    os.replace(dest_app, backup)
+    try:
+        os.replace(staging_app, dest_app)
+    except OSError:
+        # Put the old bundle back if the new one could not be installed.
+        os.replace(backup, dest_app)
+        raise
+    log(f"Previous bundle moved to {backup} (remove it on the host if desired).")
 
 
 def main():
@@ -374,9 +415,14 @@ def main():
         default=os.path.join(os.path.expanduser("~"), ".cache", "cloma-electron"),
         help="Directory to cache the Electron download",
     )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Output directory for the built .app (default: electron-app/dist)",
+    )
     args = parser.parse_args()
 
-    build(args.electron_version, args.cache_dir)
+    build(args.electron_version, args.cache_dir, args.out)
 
 
 if __name__ == "__main__":

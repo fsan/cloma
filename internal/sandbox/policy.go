@@ -86,6 +86,12 @@ func LoadNetworkPolicy(path string) (*NetworkPolicy, error) {
 	return &policy, nil
 }
 
+// Validate exposes policy validation to callers that build a policy
+// programmatically, such as `cloma policy set`.
+func (p *NetworkPolicy) Validate() error {
+	return p.validate()
+}
+
 // validate checks a parsed policy for out-of-range ports, malformed or
 // host-style domains, and allow/block conflicts.
 func (p *NetworkPolicy) validate() error {
@@ -287,6 +293,94 @@ func policyBlockOf(p *NetworkPolicy) *PolicyBlock {
 		return nil
 	}
 	return p.Block
+}
+
+// ReplaceNetworkPolicy revokes the network rules recorded by the previous
+// policy and then applies the next one. It is used by `cloma policy set` and
+// the menu bar app's policy editor.
+//
+// Removal is best-effort: the sbx backend exposes `policy rm network
+// --sandbox` for this, while the legacy `docker sandbox` plugin has no host
+// side rule removal. Every rule that could not be revoked is returned as a
+// warning so the caller can tell the user that the sandbox may need to be
+// recreated for a removal to take effect. Additions are handled by
+// ApplyNetworkPolicy exactly like a launch.
+func ReplaceNetworkPolicy(sandboxName string, previous, next *NetworkPolicy, ollamaPort int) []string {
+	var warnings []string
+	for _, resource := range policyRuleResources(previous, ollamaPort) {
+		if err := removeNetworkRule(sandboxName, resource); err != nil {
+			warnings = append(warnings, fmt.Sprintf("Could not revoke network rule %s: %v", resource, err))
+		}
+	}
+	client := &SandboxClient{}
+	warnings = append(warnings, client.ApplyNetworkPolicy(sandboxName, next, ollamaPort)...)
+	return warnings
+}
+
+// policyRuleResources returns the network rule resources a policy installed.
+// The effective policy is used so the implicit Ollama allow is included: the
+// new policy will re-add it unless it blocks that port.
+func policyRuleResources(policy *NetworkPolicy, ollamaPort int) []string {
+	if policy == nil {
+		return nil
+	}
+	host := "localhost"
+	if DetectBackend().IsSBX() {
+		host = "host.docker.internal"
+	}
+
+	seen := make(map[string]bool)
+	var resources []string
+	add := func(resource string) {
+		if resource == "" || seen[resource] {
+			return
+		}
+		seen[resource] = true
+		resources = append(resources, resource)
+	}
+
+	effective := policy.Effective(ollamaPort)
+	for _, port := range portsOf(effective.Allow) {
+		add(fmt.Sprintf("%s:%d", host, port))
+	}
+	for _, domain := range domainsOf(effective.Allow) {
+		add(domain)
+	}
+	for _, domain := range blockDomainsOf(policy.Block) {
+		add(domain)
+	}
+	return resources
+}
+
+// removeNetworkRule removes one sandbox-scoped network rule. A rule that the
+// backend reports as absent is treated as success.
+func removeNetworkRule(sandboxName, resource string) error {
+	backend := DetectBackend()
+	if backend.IsSBX() {
+		output, err := backend.Command(
+			"policy", "rm", "network",
+			"--sandbox", sandboxName,
+			"--resource", resource,
+			"--force",
+		).CombinedOutput()
+		if err != nil {
+			msg := strings.ToLower(string(output))
+			for _, absent := range []string{"not found", "no matching", "no rule", "does not exist"} {
+				if strings.Contains(msg, absent) {
+					return nil
+				}
+			}
+			return CommandError(fmt.Sprintf("`sbx policy rm network --resource %s` failed", resource), err, output)
+		}
+		return nil
+	}
+
+	// Legacy backend: policy rules live in the in-sandbox sbx CLI. Try the same
+	// removal there; not every legacy install ships the CLI.
+	if _, err := Exec(sandboxName, "sbx", "policy", "rm", "network", "--resource", resource, "--force"); err == nil {
+		return nil
+	}
+	return fmt.Errorf("installed sandbox CLI has no supported network-rule removal mechanism")
 }
 
 // allowDomain grants the sandbox outbound access to an external domain.

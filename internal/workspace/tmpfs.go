@@ -163,6 +163,18 @@ func runPrivileged(name string, args ...string) error {
 	return exec.Command("sudo", full...).Run()
 }
 
+// IsMounted reports whether path is currently a mount point. It returns false
+// for an empty path or a path that does not exist.
+func IsMounted(path string) bool {
+	if path == "" {
+		return false
+	}
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	return isMountPoint(path)
+}
+
 // isMountPoint reports whether dir is currently a mount point. It prefers the
 // `mountpoint` utility when available, falling back to parsing /proc/mounts
 // (Linux).

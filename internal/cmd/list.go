@@ -34,6 +34,10 @@ type SandboxInfo struct {
 	Agent     string    `json:"agent,omitempty"`
 	Created   time.Time `json:"created,omitempty"`
 
+	// LastUsed is the last time cloma launched, started, stopped, or opened a
+	// shell in the sandbox. The menu bar app uses it for idle sorting.
+	LastUsed time.Time `json:"last_used,omitempty"`
+
 	// NetworkPolicy is the effective network policy recorded at the last
 	// launch (allowed/blocked host ports and domains). Nil when the
 	// sandbox predates network policies.
@@ -42,6 +46,9 @@ type SandboxInfo struct {
 	// Template is the template layer applied at the last launch. Nil when the
 	// sandbox has no template.
 	Template *sandbox.TemplateInfo `json:"template,omitempty"`
+
+	// Ports are the host-to-sandbox mappings published for this sandbox.
+	Ports []sandbox.PublishedPort `json:"ports,omitempty"`
 }
 
 func runList(cmd *cobra.Command, args []string) error {
@@ -75,11 +82,17 @@ func runList(cmd *cobra.Command, args []string) error {
 			if created, err := sandbox.GetCreationTime(sb.Name); err == nil && !created.IsZero() {
 				info.Created = created
 			}
+			if lastUsed, err := sandbox.GetLastUsed(sb.Name); err == nil && !lastUsed.IsZero() {
+				info.LastUsed = lastUsed
+			}
 			if policy, err := sandbox.GetStoredNetworkPolicy(sb.Name); err == nil && policy != nil {
 				info.NetworkPolicy = policy
 			}
 			if tmpl, err := sandbox.GetStoredTemplate(sb.Name); err == nil && tmpl != nil {
 				info.Template = tmpl
+			}
+			if ports, err := sandbox.GetStoredPorts(sb.Name); err == nil && len(ports) > 0 {
+				info.Ports = ports
 			}
 			clomaSandboxes = append(clomaSandboxes, info)
 		}
@@ -106,8 +119,8 @@ func outputText(sandboxes []SandboxInfo) error {
 	}
 
 	// Print header
-	fmt.Printf("%-50s %-12s %-10s %-16s %-20s %-28s %s\n", "NAME", "STATUS", "AGENT", "TEMPLATE", "CREATED", "POLICY", "WORKSPACE")
-	fmt.Println(strings.Repeat("-", 156))
+	fmt.Printf("%-50s %-12s %-10s %-16s %-20s %-20s %-28s %s\n", "NAME", "STATUS", "AGENT", "TEMPLATE", "CREATED", "LAST USED", "POLICY", "WORKSPACE")
+	fmt.Println(strings.Repeat("-", 176))
 
 	// Print sandboxes
 	for _, sb := range sandboxes {
@@ -127,7 +140,11 @@ func outputText(sandboxes []SandboxInfo) error {
 		if !sb.Created.IsZero() {
 			created = sb.Created.Format("2006-01-02 15:04:05")
 		}
-		fmt.Printf("%-50s %-12s %-10s %-16s %-20s %-28s %s\n", sb.Name, sb.Status, agent, templateName, created, formatPolicy(sb.NetworkPolicy), workspace)
+		lastUsed := "-"
+		if !sb.LastUsed.IsZero() {
+			lastUsed = sb.LastUsed.Format("2006-01-02 15:04:05")
+		}
+		fmt.Printf("%-50s %-12s %-10s %-16s %-20s %-20s %-28s %s\n", sb.Name, sb.Status, agent, templateName, created, lastUsed, formatPolicy(sb.NetworkPolicy), workspace)
 	}
 
 	return nil

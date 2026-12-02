@@ -266,6 +266,16 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// Carry forward the network policy recorded for an existing sandbox when
+	// this run names none. This is what lets `cloma policy set` change a
+	// sandbox's policy for subsequent launches, and what keeps an explicitly
+	// recorded block list from silently disappearing on the next run.
+	if networkPolicy == nil && runNetworkPolicy == "" {
+		if stored, err := sandbox.GetStoredNetworkPolicy(sandboxName); err == nil && stored != nil {
+			networkPolicy = stored
+		}
+	}
+
 	// Display configuration
 	if verbose > 0 {
 		fmt.Println("=== Launching Agent in Sandbox ===")
@@ -334,6 +344,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 	}
 	if err := sandboxClient.Create(sandboxName, resolvedWorkspace); err != nil {
 		return fmt.Errorf("failed to create sandbox: %w", err)
+	}
+	// Record this launch for the idle-time sort and stale-sandbox prompt. The
+	// registry entry may already exist (reuse), in which case Create returns
+	// without touching it.
+	if err := sandbox.TouchSandbox(sandboxName); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: could not record last-used time: %v\n", err)
 	}
 
 	// Stage the template payload in the sandbox before launching. Staging

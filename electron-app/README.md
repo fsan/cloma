@@ -7,18 +7,37 @@ A macOS menu bar app for [cloma](https://github.com/fsan/cloma).
 Cloma lives in the macOS menu bar and lets you manage your cloma
 Docker sandboxes without opening a terminal:
 
-- **View** all cloma-managed sandboxes with their status, workspace path, agent, and creation time
-- **Group** sandboxes by workspace or by agent
-- **Sort** sandboxes by name or by creation time
-- **Status colors** — running (green), stopped (gray), other (amber) shown as colored badges
-- **Start** a stopped sandbox
-- **Stop** a running sandbox
-- **View logs** in a streaming log window
-- **Delete** a sandbox (with confirmation)
-- **Force delete** a sandbox (removes even if running)
+- **Overview** — running count plus live CPU, memory and disk usage sampled
+  from inside each running sandbox, with sparklines of recent samples
+- **View** all cloma-managed sandboxes with their status, workspace path, agent, template and creation/last-used time
+- **Search** across names, workspaces, agents, templates and network policies
+- **Filter** by running/stopped and **sort** by status, name, creation time, CPU or idle time
+- **Group** sandboxes by workspace, agent or template
+- **Bulk actions** — start, stop, restart or delete several sandboxes at once;
+  ⌘-click toggles one, shift-click selects a range
+- **Quick actions** — start all stopped, stop all running, restart all running
+- **Expand** a sandbox for details: network policy, published ports, template
+  hash, load average, process count and usage history
+- **Usage alerts** — optional notifications above sustained CPU/memory thresholds
+- **Idle prompt** — a dismissible banner for stopped sandboxes unused 30+ days
+- **Network policy editor** — change allow/block port and domain rules in place
+- **Port publishing** — map host loopback ports to sandbox ports and unpublish
+- **Start / stop / restart** sandboxes and **view logs** in a streaming window
+  with search, highlighting, match-only filtering, buffer limits and file export
+- **Delete** a sandbox safely through `cloma clean` (clears metadata and
+  `--tempfs` workspaces)
+- **Cleanup tab** — scan for orphaned registry entries, scratch workspaces,
+  ephemeral workspaces and Docker sandbox VM state, with a retention filter
+  (7/30/90 days); expand any category to inspect its exact paths, sizes, age,
+  ownership evidence and reveal them in Finder. Scans are dry runs and deletion
+  requires confirmation. Docker VM folders are only cleanable with a cloma
+  registry entry or ownership tombstone; unverified `cloma-*` VM folders are
+  shown with their size but kept
+- **Menu bar counter** — the tray icon shows the number of running sandboxes
+- **Update check** — query the latest cloma release from the header menu
 
-It shells out to the `cloma` and `docker` CLIs for all operations, so both
-must be on your `PATH`.
+It shells out to the `cloma` and `sbx` CLIs for all operations, so both
+must be on your `PATH` (`docker sandbox` is used when `sbx` is not installed).
 
 ## Architecture
 
@@ -27,12 +46,12 @@ electron-app/
 ├── main.js                 # Electron main process: tray, window, IPC, lifecycle
 ├── preload.js              # Context-isolated IPC bridge (window.cloma API)
 ├── renderer/
-│   ├── index.html          # Main dropdown UI
-│   ├── app.js              # Main UI logic (list, actions, refresh)
-│   ├── styles.css          # Main UI styles
+│   ├── index.html          # Main popover UI (sandboxes + cleanup tabs)
+│   ├── app.js              # UI state, rendering, menus, modals, polling
+│   ├── styles.css          # Design tokens, dark/light themes, components
 │   ├── logs.html           # Log viewer window
-│   ├── logs.js             # Log streaming logic
-│   └── log-styles.css       # Log viewer styles
+│   ├── logs.js             # Log streaming, auto-scroll and wrap controls
+│   └── log-styles.css      # Log viewer styles
 ├── build/
 │   ├── icon.png            # 1024×1024 app icon (generated)
 │   ├── trayIconTemplate.png        # 22×22 menu bar template icon (generated)
@@ -43,6 +62,24 @@ electron-app/
 ├── build-app.sh            # Build + install script
 └── package.json            # App metadata (no npm dependencies)
 ```
+
+The renderer talks to the Go CLI exclusively through the preload bridge:
+
+| IPC channel | CLI command |
+| --- | --- |
+| `list-sandboxes`, `refresh` | `cloma list --json` |
+| `get-usage` | `cloma usage --json` |
+| `scan-dangling` | `cloma prune --json [--older-than …]` |
+| `clean-dangling` | `cloma prune --json --force --<categories> [--older-than …]` |
+| `start-sandbox`, `bulk-start` | `cloma start …` |
+| `stop-sandbox`, `bulk-stop` | `cloma stop …` |
+| `restart-sandbox`, `bulk-restart` | `cloma restart …` |
+| `delete-sandbox`, `bulk-delete` | `cloma clean --name <name> --force` |
+| `set-policy` | `cloma policy set --name … --allow-ports …` |
+| `publish-port`, `unpublish-port` | `cloma ports publish|unpublish …` |
+| `check-updates` | `cloma update --check --json` |
+| `notify` | Electron `Notification` |
+| `save-log` | native save dialog + `fs.writeFile` |
 
 The app uses a template tray icon (black "C" with alpha) so macOS renders it
 correctly in both light and dark menu bars.

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -92,6 +93,24 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 
 	current := Version
 	outdated := isOutdated(current, targetTag)
+
+	// Machine-readable check for the menu bar app and other tooling.
+	if updateCheck && jsonOutput {
+		info := struct {
+			Current         string `json:"current"`
+			Latest          string `json:"latest"`
+			UpdateAvailable bool   `json:"update_available"`
+			Repo            string `json:"repo"`
+		}{
+			Current:         current,
+			Latest:          targetTag,
+			UpdateAvailable: outdated,
+			Repo:            repo,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(info)
+	}
 
 	// Report current vs. target.
 	fmt.Printf("Current version: %s\n", current)

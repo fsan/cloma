@@ -279,3 +279,129 @@ func TestReadMetaLegacyPlainText(t *testing.T) {
 		t.Error("legacy creation time should fall back to file mtime, got zero")
 	}
 }
+
+func TestTouchSandboxUpdatesLastUsed(t *testing.T) {
+	_, cleanup := withTempHome(t)
+	defer cleanup()
+
+	const name = "cloma-touch"
+	const ws = "/Users/test/touch-project"
+	if err := StoreMetadata(name, ws, "claude"); err != nil {
+		t.Fatalf("StoreMetadata: %v", err)
+	}
+
+	// Move LastUsed into the past so the update is observable.
+	meta, err := readMeta(name)
+	if err != nil {
+		t.Fatalf("readMeta: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	meta.LastUsed = old
+	if err := writeMeta(name, meta); err != nil {
+		t.Fatalf("writeMeta: %v", err)
+	}
+
+	if err := TouchSandbox(name); err != nil {
+		t.Fatalf("TouchSandbox: %v", err)
+	}
+	lastUsed, err := GetLastUsed(name)
+	if err != nil {
+		t.Fatalf("GetLastUsed: %v", err)
+	}
+	if !lastUsed.After(old) {
+		t.Fatalf("LastUsed = %v, want after %v", lastUsed, old)
+	}
+
+	// Touch must not clobber the other fields.
+	if got, _ := GetStoredWorkspace(name); got != ws {
+		t.Errorf("workspace after touch = %q, want %q", got, ws)
+	}
+	if got, _ := GetStoredAgent(name); got != "claude" {
+		t.Errorf("agent after touch = %q, want claude", got)
+	}
+
+	// Missing registry entries are a no-op.
+	if err := TouchSandbox("cloma-missing"); err != nil {
+		t.Errorf("TouchSandbox(missing) = %v, want nil", err)
+	}
+}
+
+func TestStoredPortsRoundTrip(t *testing.T) {
+	_, cleanup := withTempHome(t)
+	defer cleanup()
+
+	const name = "cloma-ports"
+	if err := StoreMetadata(name, "/ws", "claude"); err != nil {
+		t.Fatalf("StoreMetadata: %v", err)
+	}
+
+	port := PublishedPort{HostPort: 8080, SandboxPort: 3000, Protocol: "tcp4"}
+	if err := AddStoredPort(name, port); err != nil {
+		t.Fatalf("AddStoredPort: %v", err)
+	}
+	// Adding the same tuple replaces rather than duplicates.
+	if err := AddStoredPort(name, port); err != nil {
+		t.Fatalf("AddStoredPort (second): %v", err)
+	}
+	ports, err := GetStoredPorts(name)
+	if err != nil {
+		t.Fatalf("GetStoredPorts: %v", err)
+	}
+	if len(ports) != 1 || ports[0].HostPort != 8080 || ports[0].SandboxPort != 3000 {
+		t.Fatalf("ports = %+v, want one 8080->3000 mapping", ports)
+	}
+
+	// Updating one section preserves the ports.
+	if err := StoreNetworkPolicy(name, &NetworkPolicy{Allow: &PolicyAllow{HostPorts: []int{11434}}}); err != nil {
+		t.Fatalf("StoreNetworkPolicy: %v", err)
+	}
+	if ports, _ := GetStoredPorts(name); len(ports) != 1 {
+		t.Errorf("ports lost after policy update: %+v", ports)
+	}
+
+	if err := RemoveStoredPort(name, 8080, 3000, "tcp4"); err != nil {
+		t.Fatalf("RemoveStoredPort: %v", err)
+	}
+	if ports, _ := GetStoredPorts(name); len(ports) != 0 {
+		t.Errorf("ports after removal = %+v, want none", ports)
+	}
+}
+
+func TestRemoveWritesOwnershipTombstone(t *testing.T) {
+	home, cleanup := withTempHome(t)
+	defer cleanup()
+
+	// A tiny fake backend makes Remove's rm call deterministic without sbx.
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(bin): %v", err)
+	}
+	script := filepath.Join(binDir, "sbx")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(sbx): %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const name = "cloma-remove-tombstone"
+	if err := StoreMetadata(name, "/ws/remove", "claude"); err != nil {
+		t.Fatalf("StoreMetadata: %v", err)
+	}
+	if err := Remove(name); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+
+	// The registry is gone but the tombstone proves cloma owned it.
+	if ws, _ := GetStoredWorkspace(name); ws != "" {
+		t.Errorf("registry entry survived Remove: %q", ws)
+	}
+	record, err := HasTombstone(name)
+	if err != nil {
+		t.Fatalf("HasTombstone: %v", err)
+	}
+	if record == nil {
+		t.Fatal("Remove did not write an ownership tombstone")
+	}
+	if record.Workspace != "/ws/remove" || record.Agent != "claude" || record.RemovedAt.IsZero() {
+		t.Errorf("unexpected tombstone: %+v", record)
+	}
+}

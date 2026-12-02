@@ -9,11 +9,39 @@
 <body>
   <div id="log-app">
     <header class="log-header">
-      <span id="log-title" class="log-title">Logs</span>
-      <button id="clear-btn" class="log-btn">Clear</button>
+      <div class="log-title-wrap">
+        <span class="log-dot" id="log-dot"></span>
+        <div class="log-title-text">
+          <span class="log-title" id="log-title">Logs</span>
+          <span class="log-sub" id="log-status">connecting…</span>
+        </div>
+      </div>
+      <div class="log-actions">
+        <button id="scroll-btn" class="log-btn active" title="Auto-scroll to new lines">Auto-scroll</button>
+        <button id="wrap-btn" class="log-btn active" title="Wrap long lines">Wrap</button>
+        <button id="save-btn" class="log-btn" title="Save visible logs to a file">Save</button>
+        <button id="copy-btn" class="log-btn" title="Copy all logs">Copy</button>
+        <button id="clear-btn" class="log-btn" title="Clear the view">Clear</button>
+      </div>
     </header>
-    <pre id="log-output" class="log-output"></pre>
-    <div id="log-status" class="log-status">connecting…</div>
+    <div class="log-toolbar">
+      <div class="log-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="log-search" type="text" placeholder="Search logs…" autocomplete="off" spellcheck="false" />
+        <kbd>⌘F</kbd>
+      </div>
+      <span id="log-matches" class="log-matches"></span>
+      <button id="only-btn" class="log-btn" title="Hide lines that do not match">Only matches</button>
+      <label class="log-buffer" title="Maximum number of lines kept in this window">
+        Keep
+        <select id="buffer-size">
+          <option value="500">500 lines</option>
+          <option value="2000" selected>2,000 lines</option>
+          <option value="10000">10,000 lines</option>
+        </select>
+      </label>
+    </div>
+    <pre id="log-output" class="log-output" aria-live="polite"></pre>
   </div>
   <script src="logs.js"></script>
 </body>
