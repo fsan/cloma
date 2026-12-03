@@ -74,6 +74,27 @@ func TestFindByWorkspace(t *testing.T) {
 	}
 }
 
+func TestFindUniqueByWorkspace(t *testing.T) {
+	_, cleanup := withTempHome(t)
+	defer cleanup()
+
+	ws := "/Users/test/shared"
+
+	if err := StoreWorkspace("cloma-one", ws); err != nil {
+		t.Fatalf("StoreWorkspace: %v", err)
+	}
+	if got, err := FindUniqueByWorkspace(ws); err != nil || got != "cloma-one" {
+		t.Fatalf("FindUniqueByWorkspace with one match = %q, %v; want cloma-one", got, err)
+	}
+
+	if err := StoreWorkspace("cloma-two", ws); err != nil {
+		t.Fatalf("StoreWorkspace: %v", err)
+	}
+	if got, err := FindUniqueByWorkspace(ws); err != nil || got != "" {
+		t.Errorf("FindUniqueByWorkspace with two matches = %q, %v; want empty", got, err)
+	}
+}
+
 func TestFindByWorkspaceEmptyRegistry(t *testing.T) {
 	_, cleanup := withTempHome(t)
 	defer cleanup()
@@ -403,5 +424,60 @@ func TestRemoveWritesOwnershipTombstone(t *testing.T) {
 	}
 	if record.Workspace != "/ws/remove" || record.Agent != "claude" || record.RemovedAt.IsZero() {
 		t.Errorf("unexpected tombstone: %+v", record)
+	}
+}
+
+func TestStoreAndGetRunConfig(t *testing.T) {
+	_, cleanup := withTempHome(t)
+	defer cleanup()
+
+	const name = "cloma-run-config"
+	const ws = "/Users/test/project"
+	if err := StoreMetadata(name, ws, AgentClaude); err != nil {
+		t.Fatalf("StoreMetadata: %v", err)
+	}
+	// Fields unrelated to the run config must survive its update.
+	if err := StoreNetworkPolicy(name, &NetworkPolicy{Allow: &PolicyAllow{HostPorts: []int{11434}}}); err != nil {
+		t.Fatalf("StoreNetworkPolicy: %v", err)
+	}
+	if err := StoreTemplate(name, &TemplateInfo{Name: "tpl", Hash: "abc"}); err != nil {
+		t.Fatalf("StoreTemplate: %v", err)
+	}
+	if err := StorePorts(name, []PublishedPort{{HostPort: 8080, SandboxPort: 3000, Protocol: "tcp4"}}); err != nil {
+		t.Fatalf("StorePorts: %v", err)
+	}
+
+	want := RunConfig{
+		Model:      "deepseek-v4.1-flash:1017-cloud",
+		Agent:      AgentPi,
+		OllamaPort: 11434,
+		Flags:      "--verbose",
+	}
+	if err := StoreRunConfig(name, want); err != nil {
+		t.Fatalf("StoreRunConfig: %v", err)
+	}
+	got, err := GetRunConfig(name)
+	if err != nil {
+		t.Fatalf("GetRunConfig: %v", err)
+	}
+	if got != want {
+		t.Errorf("GetRunConfig = %+v, want %+v", got, want)
+	}
+
+	meta, err := GetMetadata(name)
+	if err != nil {
+		t.Fatalf("GetMetadata: %v", err)
+	}
+	if meta.Workspace != ws || meta.Agent != AgentPi {
+		t.Errorf("metadata workspace/agent = %q/%q, want %q/%q", meta.Workspace, meta.Agent, ws, AgentPi)
+	}
+	if meta.NetworkPolicy == nil || meta.Template == nil || len(meta.Ports) != 1 {
+		t.Errorf("run config update lost unrelated metadata: %+v", meta)
+	}
+
+	// A missing record yields an empty config, not an error.
+	empty, err := GetRunConfig("cloma-missing")
+	if err != nil || empty != (RunConfig{}) {
+		t.Errorf("GetRunConfig(missing) = %+v, %v; want empty", empty, err)
 	}
 }

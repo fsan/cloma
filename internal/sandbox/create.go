@@ -4,8 +4,17 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
+
+// sameWorkspacePath reports whether two workspace paths refer to the same
+// path after lexical cleaning. This prevents a spurious rebuild when one side
+// has a trailing slash or a redundant "." segment (for example when resuming a
+// named sandbox by its recorded workspace).
+func sameWorkspacePath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
+}
 
 // Create creates a new sandbox with the given name for the specified workspace.
 // If a warm template is available, it will be used to speed up sandbox creation.
@@ -28,7 +37,7 @@ func (c *SandboxClient) Create(sandboxName, workspace string) error {
 			return fmt.Errorf("failed to read stored workspace: %w", err)
 		}
 
-		if stored == workspace {
+		if sameWorkspacePath(stored, workspace) {
 			// The sandbox already exists with the same workspace; reuse it
 			// as-is instead of rebuilding.
 			return nil
@@ -36,7 +45,7 @@ func (c *SandboxClient) Create(sandboxName, workspace string) error {
 
 		// The workspace changed: remove the old sandbox so we can create a
 		// fresh one with the new workspace mounted.
-		fmt.Printf("Workspace changed (was %q, now %q); rebuilding sandbox %s\n", stored, workspace, sandboxName)
+		fmt.Fprintf(os.Stderr, "Workspace changed (was %q, now %q); rebuilding sandbox %s\n", stored, workspace, sandboxName)
 		if err := Clean(sandboxName); err != nil {
 			return fmt.Errorf("failed to remove stale sandbox: %w", err)
 		}
@@ -59,7 +68,10 @@ func (c *SandboxClient) Create(sandboxName, workspace string) error {
 	args = append(args, "claude", workspace)
 	cmd := backend.Command(args...)
 
-	cmd.Stdout = os.Stdout
+	// Progress goes to stderr so stdout stays available for machine-readable
+	// results (`cloma rename --json` rebuilds a sandbox and must emit only
+	// JSON on stdout).
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
@@ -479,7 +491,9 @@ printf "Start script installed successfully\n"
 	)
 	cmd := backend.Command(args...)
 
-	cmd.Stdout = os.Stdout
+	// Provisioning output is progress, not command output: keep stdout clean
+	// for commands that print JSON (cloma rename --json).
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {

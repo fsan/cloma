@@ -22,6 +22,10 @@ Docker sandboxes without opening a terminal:
 - **Idle prompt** — a dismissible banner for stopped sandboxes unused 30+ days
 - **Network policy editor** — change allow/block port and domain rules in place
 - **Port publishing** — map host loopback ports to sandbox ports and unpublish
+- **Rename** — rename a sandbox from its context menu. By default cloma
+  snapshots the sandbox filesystem so in-sandbox files are preserved; a
+  checkbox opts into a from-scratch rebuild, which is required on the legacy
+  backend.
 - **Start / stop / restart** sandboxes and **view logs** in a streaming window
   with search, highlighting, match-only filtering, buffer limits and file export
 - **Network monitor window** — a normal, resizable window that loads the
@@ -81,6 +85,7 @@ The renderer talks to the Go CLI exclusively through the preload bridge:
 | `stop-sandbox`, `bulk-stop` | `cloma stop …` |
 | `restart-sandbox`, `bulk-restart` | `cloma restart …` |
 | `delete-sandbox`, `bulk-delete` | `cloma clean --name <name> --force` |
+| `rename-sandbox` | `cloma rename --force --json [--rebuild] <old> <new>` |
 | `set-policy` | `cloma policy set --name … --allow-ports …` |
 | `publish-port`, `unpublish-port` | `cloma ports publish|unpublish …` |
 | `check-updates` | `cloma update --check --json` |

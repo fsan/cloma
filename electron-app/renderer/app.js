@@ -245,6 +245,7 @@ const ICONS = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-7l-2-2H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1Z"/></svg>',
   copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  pencil: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
   alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>',
@@ -309,6 +310,7 @@ const state = {
   policyTarget: null,
   portTarget: null,
   portProtocol: 'tcp4',
+  renameTarget: null,
 
   cleanup: {
     report: null,
@@ -439,6 +441,15 @@ const els = {
   portSave: $('port-save'),
   portCancel: $('port-cancel'),
   portClose: $('port-close'),
+  renameModal: $('rename-modal'),
+  renameTitle: $('rename-title'),
+  renameInput: $('rename-input'),
+  renameRebuild: $('rename-rebuild'),
+  renameProgress: $('rename-progress'),
+  renameError: $('rename-error'),
+  renameSave: $('rename-save'),
+  renameCancel: $('rename-cancel'),
+  renameClose: $('rename-close'),
 };
 
 // ---- Toasts and banners ----------------------------------------------------
@@ -1631,6 +1642,7 @@ function openSandboxMenu(anchor, name) {
     { type: 'sep' },
     { label: 'Edit network policy', icon: ICONS.network, onSelect: () => openPolicyEditor(name) },
     { label: 'Publish a port', icon: ICONS.external, onSelect: () => openPortModal(name) },
+    { label: 'Rename sandbox', icon: ICONS.pencil, disabled: state.busy.has(name), onSelect: () => openRenameModal(name) },
     { type: 'sep' },
     { label: 'Copy name', icon: ICONS.copy, onSelect: async () => {
       if (await copyText(name)) toast('Copied sandbox name', 'success');
@@ -1937,6 +1949,121 @@ async function unpublishPort(name, hostPort, sandboxPort, protocol) {
     await refreshList({ silent: true });
   } catch (e) {
     toast(`Unpublish failed: ${e && e.message ? e.message : e}`, 'error', 6000);
+  }
+}
+
+// ---- Rename sandbox -------------------------------------------------------
+
+// normalizeSandboxLabel mirrors the CLI's --name normalization closely enough
+// to validate input in the dialog: lowercase, non-alphanumerics to hyphens,
+// collapse/trim hyphens, and add the cloma- prefix.
+function normalizeSandboxLabel(value) {
+  let slug = String(value || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!slug) return '';
+  return slug.startsWith('cloma-') ? slug : `cloma-${slug}`;
+}
+
+function openRenameModal(name) {
+  const sb = state.sandboxes.find((s) => s.name === name);
+  if (!sb || !api || state.busy.has(name)) return;
+  state.renameTarget = name;
+  els.renameTitle.textContent = `Rename sandbox — ${name}`;
+  els.renameInput.value = '';
+  els.renameInput.placeholder = name.replace(/^cloma-/, '');
+  els.renameRebuild.checked = false;
+  showFormError(els.renameError, '');
+  els.renameProgress.classList.add('hidden');
+  els.renameSave.disabled = false;
+  els.renameSave.textContent = 'Rename';
+  els.renameCancel.disabled = false;
+  els.renameClose.disabled = false;
+  els.renameModal.classList.remove('hidden');
+  setTimeout(() => els.renameInput.focus(), 30);
+}
+
+// hideRenameModal closes the dialog unconditionally. closeRenameModal refuses
+// while a rename is in flight so the user cannot lose the only progress/error
+// surface for a potentially long rebuild.
+function hideRenameModal() {
+  els.renameModal.classList.add('hidden');
+  state.renameTarget = null;
+}
+
+function closeRenameModal() {
+  if (els.renameSave.disabled) return;
+  hideRenameModal();
+}
+
+async function saveRenameModal() {
+  if (!api || !state.renameTarget || els.renameSave.disabled) return;
+  const oldName = state.renameTarget;
+  const input = els.renameInput.value.trim();
+  const rebuild = els.renameRebuild.checked;
+  const normalized = normalizeSandboxLabel(input);
+  if (!normalized) {
+    showFormError(els.renameError, 'Enter a name with at least one letter or number.');
+    return;
+  }
+  if (normalized === oldName) {
+    showFormError(els.renameError, 'The sandbox already has that name.');
+    return;
+  }
+
+  showFormError(els.renameError, '');
+  els.renameSave.disabled = true;
+  els.renameSave.textContent = 'Renaming…';
+  els.renameCancel.disabled = true;
+  els.renameClose.disabled = true;
+  els.renameProgress.classList.remove('hidden');
+  setBusy([oldName], true);
+
+  try {
+    const res = await api.renameSandbox(oldName, input, rebuild);
+    const result = res.result || null;
+    const newName = result && result.new_name ? result.new_name : normalized;
+    for (const warning of res.warnings || []) toast(warning, 'error', 9000);
+
+    if (res.ok) {
+      // Carry per-sandbox UI state to the new name before the refresh prunes
+      // entries that no longer exist.
+      if (state.expanded.has(oldName)) {
+        state.expanded.delete(oldName);
+        state.expanded.add(newName);
+      }
+      if (state.selected.has(oldName)) {
+        state.selected.delete(oldName);
+        state.selected.add(newName);
+      }
+      if (state.lastSelected === oldName) state.lastSelected = newName;
+      if (state.sandboxHistory.has(oldName)) {
+        state.sandboxHistory.set(newName, state.sandboxHistory.get(oldName));
+        state.sandboxHistory.delete(oldName);
+      }
+      hideRenameModal();
+      const detail = result && result.data_preserved ? 'sandbox files preserved' : 'rebuilt from scratch';
+      toast(`Renamed ${oldName} → ${newName} (${detail})`, 'success', 5000);
+    } else if (result) {
+      // The replacement exists but the old sandbox could not be removed (or a
+      // non-fatal step failed); the result is still actionable.
+      hideRenameModal();
+      toast(res.error || `Renamed ${oldName} → ${newName}, but cleanup was incomplete`, 'error', 10000);
+    } else {
+      showFormError(els.renameError, res.error || 'Failed to rename sandbox');
+    }
+  } catch (e) {
+    showFormError(els.renameError, `Failed to rename sandbox: ${e && e.message ? e.message : e}`);
+  } finally {
+    setBusy([oldName], false);
+    els.renameSave.disabled = false;
+    els.renameSave.textContent = 'Rename';
+    els.renameCancel.disabled = false;
+    els.renameClose.disabled = false;
+    els.renameProgress.classList.add('hidden');
+    await refreshList({ silent: true });
+    refreshUsage();
   }
 }
 
@@ -2532,6 +2659,20 @@ els.portProtocolChips.addEventListener('click', (event) => {
   setPortProtocol(chip.dataset.protocol);
 });
 
+// Rename dialog controls.
+els.renameSave.addEventListener('click', () => saveRenameModal());
+els.renameCancel.addEventListener('click', () => closeRenameModal());
+els.renameClose.addEventListener('click', () => closeRenameModal());
+els.renameModal.addEventListener('mousedown', (event) => {
+  if (event.target === els.renameModal) closeRenameModal();
+});
+els.renameInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    saveRenameModal();
+  }
+});
+
 // ---- Keyboard --------------------------------------------------------------
 
 function isTypingTarget(target) {
@@ -2570,6 +2711,11 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'Escape') {
+    if (!els.renameModal.classList.contains('hidden')) {
+      closeRenameModal();
+      event.preventDefault();
+      return;
+    }
     if (!els.policyModal.classList.contains('hidden')) {
       closePolicyEditor();
       event.preventDefault();

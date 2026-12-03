@@ -344,6 +344,33 @@
     </div>
   </div>
 
+  <!-- Rename sandbox -->
+  <div id="rename-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-form">
+      <div class="modal-head">
+        <h3 id="rename-title">Rename sandbox</h3>
+        <button id="rename-close" class="icon-btn tiny" aria-label="Close">×</button>
+      </div>
+      <p class="form-hint">cloma cannot rename a sandbox in place. By default it snapshots the sandbox filesystem, creates the new sandbox from that snapshot, and removes the old one, so installed packages and files inside the sandbox are preserved. The host workspace is remounted; agent configuration is regenerated. A running sandbox is stopped first.</p>
+      <div class="form-grid">
+        <label class="form-field">
+          <span>New name</span>
+          <input id="rename-input" placeholder="work" autocomplete="off" spellcheck="false" />
+        </label>
+      </div>
+      <label class="form-check">
+        <input id="rename-rebuild" type="checkbox" />
+        <span>Rebuild from scratch instead (faster; discards in-sandbox files). Required on the legacy docker sandbox backend.</span>
+      </label>
+      <p id="rename-progress" class="form-hint hidden">Recreating the sandbox… this can take a while.</p>
+      <div id="rename-error" class="form-error hidden"></div>
+      <div class="modal-actions">
+        <button id="rename-cancel" class="btn btn-ghost">Cancel</button>
+        <button id="rename-save" class="btn btn-primary">Rename</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Confirmation / about modal. -->
   <div id="modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal">

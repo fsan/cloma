@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('cloma', {
   stopSandbox: (name) => ipcRenderer.invoke('stop-sandbox', name),
   restartSandbox: (name) => ipcRenderer.invoke('restart-sandbox', name),
   deleteSandbox: (name) => ipcRenderer.invoke('delete-sandbox', name),
+  renameSandbox: (name, newName, rebuild) => ipcRenderer.invoke('rename-sandbox', name, newName, rebuild),
   bulkStart: (names) => ipcRenderer.invoke('bulk-start', names),
   bulkStop: (names) => ipcRenderer.invoke('bulk-stop', names),
   bulkRestart: (names) => ipcRenderer.invoke('bulk-restart', names),

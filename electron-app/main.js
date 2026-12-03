@@ -262,6 +262,19 @@ async function removeSandbox(name) {
   return cloma(['clean', '--name', name, '--force'], { timeout: 45000 });
 }
 
+// Rename a sandbox through `cloma rename --force --json`. The sandbox backend
+// cannot rename in place, so cloma recreates the sandbox under the new name.
+// By default it snapshots the old filesystem and preserves in-sandbox files;
+// when rebuild is true it recreates from scratch (--rebuild). --force is
+// required because the app has no TTY for cloma's confirmation prompt, and
+// provisioning/snapshotting can take several minutes, hence the long timeout.
+async function renameSandbox(name, newName, rebuild) {
+  const args = ['rename', '--force', '--json'];
+  if (rebuild) args.push('--rebuild');
+  args.push(String(name), String(newName));
+  return cloma(args, { timeout: 1800000 });
+}
+
 // Bulk start/stop: one cloma invocation, which loops over names internally.
 async function bulkSandboxAction(action, names) {
   if (!Array.isArray(names) || names.length === 0) return { ok: true, error: null };
@@ -536,6 +549,43 @@ ipcMain.handle('delete-sandbox', async (event, name) => {
   const res = await removeSandbox(name);
   return { ok: res.code === 0, error: (res.stderr || res.stdout || '').trim() };
 });
+
+ipcMain.handle('rename-sandbox', async (event, name, newName, rebuild) => {
+  if (!name || !newName) {
+    return { ok: false, error: 'sandbox name and new name are required' };
+  }
+  const res = await renameSandbox(name, newName, !!rebuild);
+  let result = null;
+  try { result = parseClomaJSON(res.stdout); } catch (e) { /* handled below */ }
+  if (!result) {
+    return { ok: false, error: renameErrorText(res) };
+  }
+  return {
+    ok: res.code === 0,
+    result,
+    warnings: Array.isArray(result.warnings) ? result.warnings : [],
+    // A nonzero exit with a result means the new sandbox exists but a
+    // non-fatal step (usually removing the old one) failed; result.warnings
+    // carries the details.
+    error: res.code === 0 ? null : 'rename completed with warnings',
+  };
+});
+
+// renameErrorText extracts the useful failure message. cloma prints
+// "Using config file: …" to stderr on every run when a config file exists, so
+// that line is dropped before falling back to the process error.
+function renameErrorText(res) {
+  const lines = String(res.stderr || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line) => !line.startsWith('Using config file:'));
+  if (lines.length) return lines.join(' ');
+  const stdout = String(res.stdout || '').trim();
+  if (stdout) return stdout;
+  if (res.err && res.err.message) return String(res.err.message);
+  return 'rename failed';
+}
 
 ipcMain.handle('bulk-start', async (event, names) => bulkSandboxAction('start', names));
 ipcMain.handle('bulk-stop', async (event, names) => bulkSandboxAction('stop', names));

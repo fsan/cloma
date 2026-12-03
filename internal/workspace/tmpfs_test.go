@@ -151,3 +151,98 @@ func TestCreateTmpfsFallback(t *testing.T) {
 		t.Errorf("fallback dir still exists after UnmountTmpfs")
 	}
 }
+
+func TestMoveTmpfsWorkspace(t *testing.T) {
+	home, cleanup := withTempHome(t)
+	defer cleanup()
+
+	tmpBase, err := os.MkdirTemp("", "cloma-tmpfs-move-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(tmpBase)
+
+	origTempBase := tempDirBase
+	tempDirBase = tmpBase
+	defer func() { tempDirBase = origTempBase }()
+
+	t.Run("moves tmpfs-base directory", func(t *testing.T) {
+		oldName := "cloma-move-old"
+		newName := "cloma-move-new"
+		oldPath := filepath.Join(TmpfsBaseDir(), oldName)
+		if err := os.MkdirAll(oldPath, 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(oldPath, "data.txt"), []byte("keep me"), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		got, moved, err := MoveTmpfsWorkspace(oldPath, oldName, newName)
+		if err != nil {
+			t.Fatalf("MoveTmpfsWorkspace: %v", err)
+		}
+		if !moved {
+			t.Fatal("moved = false, want true")
+		}
+		want := filepath.Join(TmpfsBaseDir(), newName)
+		if got != want {
+			t.Errorf("new path = %q, want %q", got, want)
+		}
+		if data, err := os.ReadFile(filepath.Join(got, "data.txt")); err != nil || string(data) != "keep me" {
+			t.Errorf("moved contents = %q, %v; want %q", data, err, "keep me")
+		}
+		if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+			t.Errorf("old path still exists after move")
+		}
+	})
+
+	t.Run("moves temp-dir fallback", func(t *testing.T) {
+		oldName := "cloma-fallback-old"
+		newName := "cloma-fallback-new"
+		oldPath := filepath.Join(tmpBase, oldName)
+		if err := os.MkdirAll(oldPath, 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		got, moved, err := MoveTmpfsWorkspace(oldPath, oldName, newName)
+		if err != nil || !moved {
+			t.Fatalf("MoveTmpfsWorkspace = %q, %v, %v; want moved", got, moved, err)
+		}
+		if want := filepath.Join(tmpBase, newName); got != want {
+			t.Errorf("new path = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("leaves a non-ephemeral workspace alone", func(t *testing.T) {
+		dir := filepath.Join(home, "project")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		got, moved, err := MoveTmpfsWorkspace(dir, "cloma-old", "cloma-new")
+		if err != nil || moved || got != dir {
+			t.Errorf("MoveTmpfsWorkspace = %q, %v, %v; want unchanged", got, moved, err)
+		}
+	})
+
+	t.Run("refuses an existing destination", func(t *testing.T) {
+		oldName := "cloma-collide-old"
+		newName := "cloma-collide-new"
+		oldPath := filepath.Join(TmpfsBaseDir(), oldName)
+		dest := filepath.Join(TmpfsBaseDir(), newName)
+		if err := os.MkdirAll(oldPath, 0755); err != nil {
+			t.Fatalf("MkdirAll old: %v", err)
+		}
+		if err := os.MkdirAll(dest, 0755); err != nil {
+			t.Fatalf("MkdirAll dest: %v", err)
+		}
+		if _, moved, err := MoveTmpfsWorkspace(oldPath, oldName, newName); err == nil || moved {
+			t.Errorf("MoveTmpfsWorkspace onto an existing dir = moved %v, err %v; want error", moved, err)
+		}
+	})
+
+	t.Run("reports a missing source", func(t *testing.T) {
+		oldName := "cloma-missing-old"
+		if _, moved, err := MoveTmpfsWorkspace(filepath.Join(TmpfsBaseDir(), oldName), oldName, "cloma-missing-new"); err == nil || moved {
+			t.Errorf("MoveTmpfsWorkspace missing source = moved %v, err %v; want error", moved, err)
+		}
+	})
+}

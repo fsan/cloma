@@ -30,7 +30,7 @@ func resolveSandboxNameFromWorkspace(workspacePath string) (string, string, erro
 	// If the path-derived name has no registry entry, search for a sandbox
 	// created with --name from this workspace.
 	if stored, _ := sandbox.GetStoredWorkspace(sandboxName); stored == "" {
-		if found, _ := sandbox.FindByWorkspace(resolvedWorkspace); found != "" {
+		if found, _ := sandbox.FindUniqueByWorkspace(resolvedWorkspace); found != "" {
 			sandboxName = found
 		}
 	}

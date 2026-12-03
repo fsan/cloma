@@ -99,6 +99,13 @@ cloma usage
 # Restart a sandbox
 cloma restart cloma-demo
 
+# Resume an existing sandbox by name (reuses its recorded workspace,
+# agent, model, port and extra flags)
+cloma run --name cloma-demo
+
+# Rename a sandbox (rebuilt under the new name; see `cloma rename` below)
+cloma rename cloma-demo work
+
 # Edit a sandbox network policy or publish a port
 cloma policy set --name cloma-demo --allow-ports 3000
 cloma ports publish --name cloma-demo --host 8080 --sandbox 3000
@@ -147,6 +154,9 @@ without opening a terminal:
   previous rules are revoked before the new policy is applied.
 - **Port publishing** — map a host loopback port to a sandbox port and remove
   mappings from the details panel.
+- **Rename** — rename a sandbox from its context menu. The app exposes the
+  default data-preserving snapshot and an explicit "rebuild from scratch"
+  option, and refreshes the list when the new name is ready.
 - **Lifecycle actions** — start, stop, restart, stream logs, open a shell,
   reveal the workspace in Finder, or delete safely through `cloma clean`.
 - **Cleanup tab** — scan `~/.cloma` and Docker's sandbox VM state for orphaned
@@ -967,7 +977,7 @@ the env var, so it stays out of the on-disk config).
 | `--port` | `-p` | `11434` | Ollama port |
 | `--flags` | `-f` | (empty) | Additional agent flags |
 | `--agent` | | `claude` | Code agent: `claude` (Claude Code), `grok` (Grok Build), `kimi` (Kimi Code), `openclaw` (OpenClaw), `junie` (Junie CLI), `pi` (Pi coding agent) or `dsh` (DeepSeek Harness) |
-| `--name` | `-n` | (auto) | Name this cloma instance (overrides the workspace-derived sandbox name) |
+| `--name` | `-n` | (auto) | Name this cloma instance (overrides the workspace-derived sandbox name). Running an existing name resumes it and reuses its recorded workspace, agent, model, port and flags |
 | `--env` | `-e` | (empty) | Environment variable to set in the sandbox (`KEY=VALUE`); repeatable |
 | `--interactive` | `-i` | off | Fill in options interactively: prompt for required parameters (workspace, port, model, agent), then optional ones |
 | `--tempfs` | | off | Use an ephemeral in-memory (tmpfs) workspace on the host instead of the local directory (falls back to a `/tmp` dir on macOS) |
@@ -985,9 +995,9 @@ without colliding:
 cloma --name one   -w ~/myproject --agent claude
 cloma --name two   -w ~/myproject --agent kimi
 
-# When --name is set and --workspace is omitted, the current directory is
-# used as the workspace (instead of creating a random one), so this runs
-# from the folder you are in:
+# When --name is set and --workspace is omitted, an existing sandbox is
+# resumed with its recorded workspace (from any directory). A new named
+# sandbox defaults to the current directory instead of a random workspace:
 cloma --name one
 cloma --name two
 ```
@@ -997,6 +1007,28 @@ for special chars) and ensures the `cloma-` prefix, so `--name one` becomes
 the sandbox `cloma-one`. Passing an already-prefixed name (e.g. one copied
 from `cloma list`) is idempotent. A label with no alphanumeric characters is
 rejected.
+
+### Resuming a sandbox by name
+
+`cloma run --name <sandbox>` resumes an existing sandbox and reuses what was
+recorded at its last launch:
+
+- **Workspace** — when `--workspace` is omitted, the workspace recorded when
+  the sandbox was created is used, so the command works from any directory.
+  An explicit `--workspace` still wins (and recreates the sandbox if it points
+  somewhere else).
+- **Agent, model, Ollama port and extra agent flags** — reused unless you pass
+  the corresponding flag again. For example, after
+  `cloma run --name learning-pi --agent pi --model deepseek-v4.1-flash:1017-cloud`
+  once, `cloma run --name learning-pi` launches the same agent and model.
+- **Template and network policy** — carried forward from the sandbox record.
+- **Environment variables** — deliberately *not* recorded, because they often
+  contain secrets. Pass `--env` again on each launch that needs them.
+
+If the recorded workspace no longer exists, cloma stops with an actionable
+error instead of silently creating a new sandbox in the current folder. If no
+sandbox has the requested name but another cloma sandbox already uses the
+current folder, cloma warns and prints the name to resume instead.
 
 Use the same `--name` with the other commands to target a specific instance:
 
@@ -1110,6 +1142,99 @@ cloma clean --name cloma-myproject-a1b2c3d4
 # Remove several sandboxes in sequence
 cloma clean --force cloma-a cloma-b
 ```
+
+### `cloma rename`
+
+Rename an existing cloma-managed sandbox.
+
+```bash
+# Rename by label (the cloma- prefix is added automatically)
+cloma rename old-name work
+
+# Rename a full name copied from cloma list
+cloma rename cloma-myproject-a1b2c3d4 cloma-work
+
+# Equivalent: target the current sandbox with --name
+cloma rename --name cloma-myproject-a1b2c3d4 cloma-work
+
+# Discard the in-sandbox filesystem and rebuild from scratch
+cloma rename cloma-old cloma-new --rebuild
+
+# Skip the confirmation prompt (for scripts)
+cloma rename cloma-old cloma-new --force
+
+# Machine-readable result
+cloma rename cloma-old cloma-new --force --json
+```
+
+Both arguments are treated like `--name` labels: cloma slugifies them and
+ensures the `cloma-` prefix, so `cloma rename old work` is the same as
+`cloma rename cloma-old cloma-work`.
+
+**How it works.** Docker Sandboxes has no rename operation — a sandbox's name
+is fixed when it is created, for both the standalone `sbx` CLI and the legacy
+`docker sandbox` plugin. `cloma rename` therefore recreates the sandbox under
+the new name.
+
+On the **sbx** backend the default preserves the sandbox filesystem:
+
+1. Stop the old sandbox (a local `sbx template save` requires it).
+2. Snapshot it with `sbx template save`.
+3. Create the replacement with `sbx create --pull never -t <snapshot>`.
+4. Remove the temporary snapshot and the old sandbox.
+
+This carries over installed packages and files inside the sandbox. The
+snapshot covers the container filesystem; it excludes host workspace bind
+mounts (cloma remounts the same host workspace path) and mounted filesystems
+such as `/var/lib/docker`. Agent configuration is regenerated by the launch
+script, and cloma's recorded template layer is staged again.
+
+The **legacy `docker sandbox` backend** has no snapshot primitive, so it
+requires `--rebuild`. `--rebuild` also works on sbx to skip the snapshot and
+provision a fresh sandbox (faster, but in-sandbox files are lost).
+
+In both modes cloma carries over everything it records:
+
+- the workspace (unchanged for a normal workspace; a `--tempfs` mount point is
+  moved from `~/.cloma/tmpfs/<old>` to `~/.cloma/tmpfs/<new>`, or the `/tmp`
+  fallback directory is renamed);
+- the agent and creation time (the last-used time is refreshed, since the
+  rename counts as activity);
+- the effective network policy, which is re-applied to the new sandbox;
+- the template record, and the template is staged again when its source is
+  still available;
+- published port mappings, which are re-created after the old sandbox is gone
+  so the host ports are free.
+
+**What is not preserved.** Running processes and agent/terminal sessions always
+end when the sandbox is stopped. With `--rebuild`, anything stored only inside
+the old microVM is lost: extra packages installed by hand, shell history, and
+agent session state kept outside the workspace. With the default snapshot path,
+those filesystem contents are carried over, but host-mounted workspaces are
+remounted by path rather than copied, and mounted filesystems such as
+`/var/lib/docker` are excluded. The temporary snapshot is deleted after the
+new sandbox is created; if deletion fails, cloma warns and prints the tag so
+you can remove it with `sbx template rm --force <tag>`.
+
+**Safety and interactions with other features:**
+
+- A running sandbox is stopped first; its agent/shell session ends and is not
+  restarted. The replacement keeps the old run state: a running sandbox is left
+  running, a stopped one is left stopped.
+- An active `cloma net capture` on the sandbox is refused, because the pcap
+  lives in the old microVM. Stop the capture first (`cloma net capture stop
+  <id>`) so it is downloaded.
+- Completed captures are historical records and keep the sandbox name they
+  were recorded under.
+- The old name's cloma metadata is removed and an ownership tombstone is
+  written, so `cloma prune` can still reclaim legacy Docker VM state left
+  under the old name.
+- After renaming a sandbox that originally had a path-derived name, the
+  workspace no longer maps to that name. `cloma run` (and `shell`, `stop`,
+  `clean` and `doctor`) fall back to the registry and use the renamed sandbox
+  when it is the only cloma sandbox recorded for that workspace. Passing
+  `--name <new>` is always unambiguous.
+- The menu bar app picks up the new name on its next refresh.
 
 ### `cloma start`
 

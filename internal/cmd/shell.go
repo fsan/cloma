@@ -83,7 +83,7 @@ func runShell(cmd *cobra.Command, args []string) error {
 		// a sandbox created with --name from this workspace.
 		sandboxName = workspace.SandboxName(resolvedWorkspace)
 		if stored, _ := sandbox.GetStoredWorkspace(sandboxName); stored == "" {
-			if found, _ := sandbox.FindByWorkspace(resolvedWorkspace); found != "" {
+			if found, _ := sandbox.FindUniqueByWorkspace(resolvedWorkspace); found != "" {
 				sandboxName = found
 			}
 		}

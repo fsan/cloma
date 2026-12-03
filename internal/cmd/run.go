@@ -41,10 +41,15 @@ var runCmd = &cobra.Command{
 This command will:
   1. Resolve the workspace path
   2. Check prerequisites (Ollama, model, sandbox CLI)
-  3. Create the sandbox if needed
+  3. Create or resume the sandbox
   4. Stage and apply the template layer, if one is configured
   5. Configure network proxy for host access
   6. Launch the agent interactively
+
+Passing --name resumes an existing sandbox: when a flag is omitted, its
+recorded workspace, agent, model, Ollama port and extra agent flags are
+reused, so "cloma run --name work" works from any directory. Environment
+variables are not recorded (they often contain secrets); pass --env again.
 
 The sandbox is isolated from your host system but has access to the
 specified workspace directory and can connect to Ollama running on the host.`,
@@ -118,47 +123,6 @@ func runRun(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Get configuration values
-	model := runModel
-	if model == "" {
-		model = config.GetModel()
-	}
-
-	ollamaPort := runPort
-	if ollamaPort == 0 {
-		ollamaPort = config.GetOllamaPort()
-	}
-
-	ollamaURL := fmt.Sprintf("http://localhost:%d", ollamaPort)
-
-	// Resolve the code agent (claude by default, grok for Grok Build, kimi for
-	// Kimi Code, openclaw for OpenClaw, junie for Junie CLI, pi for the Pi
-	// coding agent, dsh for DeepSeek Harness).
-	agent := runAgent
-	if agent == "" {
-		agent = config.GetAgent()
-	}
-	agent = sandbox.NormalizeAgent(agent)
-
-	// Resolve an explicitly requested template early so a bad spec fails
-	// before any sandbox work. An existing sandbox's recorded template is
-	// carried forward later, once its name is known.
-	var tpl *clomatemplate.Template
-	if !runNoTemplate {
-		templateSpec := runTemplate
-		if templateSpec == "" {
-			templateSpec = config.GetTemplate()
-		}
-		if templateSpec != "" {
-			t, err := resolveTemplate(templateSpec, agent)
-			if err != nil {
-				return fmt.Errorf("--template: %w", err)
-			}
-			tpl = t
-			defer tpl.Cleanup()
-		}
-	}
-
 	// Validate user-supplied --env entries before doing any work so a
 	// malformed value fails fast instead of after sandbox provisioning.
 	for _, e := range runEnv {
@@ -178,12 +142,14 @@ func runRun(cmd *cobra.Command, args []string) error {
 		networkPolicy = p
 	}
 
-	// Resolve the workspace and derive the sandbox name. With --tempfs the
-	// workspace is an in-memory (tmpfs) mount on the host instead of a local
-	// directory; the sandbox name must be known first so the mount point can
-	// be named after it.
+	// Resolve the workspace and sandbox name. With --tempfs the workspace is
+	// an in-memory (tmpfs) mount on the host instead of a local directory; the
+	// sandbox name must be known first so the mount point can be named after
+	// it. Otherwise --name is resolved first so an existing sandbox resumes
+	// with its recorded workspace, not the caller's current directory.
 	var resolvedWorkspace string
 	var sandboxName string
+	var namedSandboxExists bool
 	var err error
 	if runTempfs {
 		if runName != "" {
@@ -205,34 +171,103 @@ func runRun(cmd *cobra.Command, args []string) error {
 		// Stash whether we got a real tmpfs mount so the display line below
 		// can distinguish it from the /tmp fallback used on macOS.
 		runTempfsMounted = isTmpfsMount
-	} else {
-		workspacePath := runWorkspace
-		if workspacePath == "" {
-			if runName != "" {
-				// A named instance is meant to run from a real folder, so default
-				// to the current directory instead of creating a random workspace.
-				// This lets several named instances share the same workspace.
-				workspacePath = "."
-			}
-			// else: leave empty so Resolve creates a random workspace.
-		}
-
-		resolvedWorkspace, err = workspace.Resolve(workspacePath)
+	} else if runName != "" {
+		sandboxName, resolvedWorkspace, namedSandboxExists, err = resolveNamedRunTarget(runName, runWorkspace)
 		if err != nil {
-			return fmt.Errorf("failed to resolve workspace: %w\nHint: Ensure the path exists: %s", err, workspacePath)
+			return err
 		}
-
-		// Generate sandbox name: use the user-supplied label (--name) when
-		// given, otherwise derive it from the workspace path. The label lets
-		// the user run several instances from the same folder without name
-		// collisions.
-		if runName != "" {
-			sandboxName, err = workspace.ResolveSandboxName(runName)
-			if err != nil {
-				return fmt.Errorf("invalid sandbox name %q: %w", runName, err)
+	} else {
+		// No --name: an explicit workspace is resolved as-is; an empty one
+		// creates a random scratch workspace.
+		resolvedWorkspace, err = workspace.Resolve(runWorkspace)
+		if err != nil {
+			return fmt.Errorf("failed to resolve workspace: %w\nHint: Ensure the path exists: %s", err, runWorkspace)
+		}
+		sandboxName = workspace.SandboxName(resolvedWorkspace)
+		// If the path-derived name has no cloma record, use a sandbox created
+		// from this workspace under another name (for example one renamed with
+		// `cloma rename`, or created with --name). This mirrors how
+		// `cloma shell`, `stop` and `clean` resolve a workspace.
+		if stored, _ := sandbox.GetStoredWorkspace(sandboxName); stored == "" {
+			if found, _ := sandbox.FindUniqueByWorkspace(resolvedWorkspace); found != "" {
+				sandboxName = found
 			}
-		} else {
-			sandboxName = workspace.SandboxName(resolvedWorkspace)
+		}
+	}
+
+	// Explain the common "why did it create a new sandbox?" case: --name points
+	// at a name that does not exist, while another sandbox already uses this
+	// workspace.
+	if runName != "" && !runTempfs && !namedSandboxExists {
+		if found, _ := sandbox.FindUniqueByWorkspace(resolvedWorkspace); found != "" && found != sandboxName {
+			fmt.Fprintf(os.Stderr, "Warning: no sandbox named %s; found %s for this workspace. To resume it, run `cloma run --name %s`.\n", sandboxName, found, found)
+		}
+	}
+
+	// Reuse the launch parameters recorded for an existing sandbox when the
+	// corresponding flag is omitted. Explicit flags win; config values are the
+	// fallback for sandboxes created before parameters were recorded. Env vars
+	// are intentionally not recorded (they often hold secrets) and must be
+	// passed again explicitly.
+	storedCfg, err := sandbox.GetRunConfig(sandboxName)
+	if err != nil {
+		return fmt.Errorf("failed to read recorded launch parameters for %s: %w", sandboxName, err)
+	}
+
+	model := storedCfg.Model
+	if model == "" {
+		model = config.GetModel()
+	}
+	if runModel != "" {
+		model = runModel
+	}
+
+	ollamaPort := storedCfg.OllamaPort
+	if ollamaPort == 0 {
+		ollamaPort = config.GetOllamaPort()
+	}
+	if runPort != 0 {
+		ollamaPort = runPort
+	}
+
+	ollamaURL := fmt.Sprintf("http://localhost:%d", ollamaPort)
+
+	// Resolve the code agent (claude by default, grok for Grok Build, kimi for
+	// Kimi Code, openclaw for OpenClaw, junie for Junie CLI, pi for the Pi
+	// coding agent, dsh for DeepSeek Harness). A recorded agent wins over the
+	// config default so `cloma run --name <sandbox>` resumes the same agent.
+	agent := storedCfg.Agent
+	if agent == "" {
+		agent = config.GetAgent()
+	}
+	if runAgent != "" {
+		agent = runAgent
+	}
+	agent = sandbox.NormalizeAgent(agent)
+
+	// --flags "" is a meaningful explicit choice (clear recorded flags), so it
+	// is detected with Changed rather than a non-empty check. The interactive
+	// wizard also counts as explicit.
+	launchFlags := storedCfg.Flags
+	if runInteractive || cmd.Flags().Changed("flags") {
+		launchFlags = runFlags
+	}
+
+	// Resolve an explicitly requested template using the final agent. An
+	// existing sandbox's recorded template is carried forward below.
+	var tpl *clomatemplate.Template
+	if !runNoTemplate {
+		templateSpec := runTemplate
+		if templateSpec == "" {
+			templateSpec = config.GetTemplate()
+		}
+		if templateSpec != "" {
+			t, err := resolveTemplate(templateSpec, agent)
+			if err != nil {
+				return fmt.Errorf("--template: %w", err)
+			}
+			tpl = t
+			defer tpl.Cleanup()
 		}
 	}
 
@@ -301,8 +336,8 @@ func runRun(cmd *cobra.Command, args []string) error {
 	} else if runNoTemplate {
 		fmt.Printf("Template: none (--no-template)\n")
 	}
-	if runFlags != "" {
-		fmt.Printf("Flags: %s\n", runFlags)
+	if launchFlags != "" {
+		fmt.Printf("Flags: %s\n", launchFlags)
 	}
 	if len(runEnv) > 0 {
 		fmt.Printf("Env: %s\n", strings.Join(runEnv, " "))
@@ -350,6 +385,17 @@ func runRun(cmd *cobra.Command, args []string) error {
 	// without touching it.
 	if err := sandbox.TouchSandbox(sandboxName); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: could not record last-used time: %v\n", err)
+	}
+	// Record the effective launch parameters so a later `cloma run --name`
+	// resumes with the same agent, model, port and flags without repeating
+	// them. Env vars are not recorded because they often contain secrets.
+	if err := sandbox.StoreRunConfig(sandboxName, sandbox.RunConfig{
+		Model:      model,
+		Agent:      agent,
+		OllamaPort: ollamaPort,
+		Flags:      launchFlags,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: could not record launch parameters: %v\n", err)
 	}
 
 	// Stage the template payload in the sandbox before launching. Staging
@@ -449,11 +495,11 @@ func runRun(cmd *cobra.Command, args []string) error {
 			fmt.Sprintf("CLAUDE_CODE_MODEL=%s", model),
 		)
 	}
-	if runFlags != "" {
-		envVars = append(envVars, fmt.Sprintf("CLOMA_FLAGS=%s", runFlags))
+	if launchFlags != "" {
+		envVars = append(envVars, fmt.Sprintf("CLOMA_FLAGS=%s", launchFlags))
 		// Backwards-compatible alias used by the previous Claude Code script.
 		if agent == sandbox.AgentClaude {
-			envVars = append(envVars, fmt.Sprintf("CLAUDE_CODE_FLAGS=%s", runFlags))
+			envVars = append(envVars, fmt.Sprintf("CLAUDE_CODE_FLAGS=%s", launchFlags))
 		}
 	}
 
@@ -495,6 +541,42 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	// Execute agent in sandbox
 	return launchAgent(sandboxName, resolvedWorkspace, envVars)
+}
+
+// resolveNamedRunTarget resolves an explicit --name and its workspace.
+//
+// When --workspace is omitted, an existing sandbox resumes with the workspace
+// recorded when it was created, regardless of the caller's current directory.
+// This is what makes `cloma run --name <sandbox>` resume the sandbox instead of
+// rebuilding it at the current folder. A new named sandbox still defaults to
+// the current directory. existing reports whether a cloma registry record was
+// found for the name.
+func resolveNamedRunTarget(nameLabel, workspaceFlag string) (name, workspacePath string, existing bool, err error) {
+	name, err = workspace.ResolveSandboxName(nameLabel)
+	if err != nil {
+		return "", "", false, fmt.Errorf("invalid sandbox name %q: %w", nameLabel, err)
+	}
+
+	stored, _ := sandbox.GetStoredWorkspace(name)
+	if stored != "" {
+		existing = true
+		if workspaceFlag == "" {
+			resolved, resolveErr := workspace.Resolve(stored)
+			if resolveErr != nil {
+				return "", "", true, fmt.Errorf("sandbox %s records workspace %s, which is not accessible: %w\nHint: pass --workspace to point it at a new location (this recreates the sandbox and discards its in-sandbox files), or remove it with `cloma clean --name %s`", name, stored, resolveErr, name)
+			}
+			return name, resolved, true, nil
+		}
+	}
+
+	if workspaceFlag == "" {
+		workspaceFlag = "."
+	}
+	resolved, resolveErr := workspace.Resolve(workspaceFlag)
+	if resolveErr != nil {
+		return "", "", existing, fmt.Errorf("failed to resolve workspace: %w\nHint: Ensure the path exists: %s", resolveErr, workspaceFlag)
+	}
+	return name, resolved, existing, nil
 }
 
 // isValidEnvAssignment reports whether s is a valid KEY=VALUE assignment

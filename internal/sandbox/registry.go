@@ -55,6 +55,14 @@ type sandboxMeta struct {
 	Agent     string    `json:"agent,omitempty"`
 	Created   time.Time `json:"created,omitempty"`
 
+	// Model, OllamaPort and LaunchFlags record the effective `cloma run`
+	// parameters from the last launch so a later `cloma run --name <sandbox>`
+	// can reuse them without repeating the flags. Environment variables are
+	// deliberately not recorded (they often hold secrets).
+	Model       string `json:"model,omitempty"`
+	OllamaPort  int    `json:"ollama_port,omitempty"`
+	LaunchFlags string `json:"launch_flags,omitempty"`
+
 	// LastUsed is updated whenever cloma launches, starts, stops, or opens a
 	// shell in the sandbox. The menu bar app uses it to sort by idle time and
 	// to prompt about stopped sandboxes that have not been used in a while.
@@ -410,6 +418,47 @@ func RemoveStoredPort(sandboxName string, hostPort, sandboxPort int, protocol st
 	return writeMeta(sandboxName, meta)
 }
 
+// RunConfig is the launch configuration recorded for a sandbox. It lets
+// `cloma run --name <sandbox>` resume with the same agent/model/port/flags
+// instead of requiring them to be repeated on every launch.
+type RunConfig struct {
+	Model      string `json:"model,omitempty"`
+	Agent      string `json:"agent,omitempty"`
+	OllamaPort int    `json:"ollama_port,omitempty"`
+	Flags      string `json:"flags,omitempty"`
+}
+
+// GetRunConfig returns the launch parameters recorded for a sandbox. Empty
+// fields mean none were recorded (for example a sandbox created before these
+// parameters were persisted).
+func GetRunConfig(sandboxName string) (RunConfig, error) {
+	meta, err := GetMetadata(sandboxName)
+	if err != nil {
+		return RunConfig{}, err
+	}
+	return RunConfig{
+		Model:      meta.Model,
+		Agent:      meta.Agent,
+		OllamaPort: meta.OllamaPort,
+		Flags:      meta.LaunchFlags,
+	}, nil
+}
+
+// StoreRunConfig records the effective launch parameters for a sandbox,
+// preserving every other metadata field. Callers pass the resolved values they
+// actually launched with; an empty Flags clears previously recorded flags.
+func StoreRunConfig(sandboxName string, cfg RunConfig) error {
+	meta, err := readMeta(sandboxName)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to read metadata for sandbox %s: %w", sandboxName, err)
+	}
+	meta.Model = cfg.Model
+	meta.Agent = cfg.Agent
+	meta.OllamaPort = cfg.OllamaPort
+	meta.LaunchFlags = cfg.Flags
+	return writeMeta(sandboxName, meta)
+}
+
 // GetStoredAgent returns the agent recorded for a sandbox name.
 // Returns "" and nil when no record exists or the agent was not recorded.
 func GetStoredAgent(sandboxName string) (string, error) {
@@ -490,20 +539,46 @@ func RemoveStoredWorkspace(sandboxName string) error {
 // workspace path matches the given path. This is used as a fallback when a
 // command derives a sandbox name from the workspace directory but no sandbox
 // with that name exists — which happens when the sandbox was created with
-// --name (a label-based name without a path hash).
+// --name (a label-based name without a path hash), or renamed with
+// `cloma rename`.
 //
 // Returns the sandbox name and nil if a match is found, or "" and nil if no
-// match exists.
+// match exists. When several sandboxes record the same workspace, the first
+// name in registry (lexicographic) order is returned; callers that need an
+// unambiguous choice should use FindUniqueByWorkspace.
 func FindByWorkspace(workspace string) (string, error) {
+	names, err := findWorkspaceMatches(workspace)
+	if err != nil || len(names) == 0 {
+		return "", err
+	}
+	return names[0], nil
+}
+
+// FindUniqueByWorkspace is like FindByWorkspace, but returns "" when more than
+// one sandbox records the same workspace. It is the safe fallback for commands
+// that would otherwise silently pick one of several named instances sharing a
+// folder (for example after renaming a path-derived sandbox).
+func FindUniqueByWorkspace(workspace string) (string, error) {
+	names, err := findWorkspaceMatches(workspace)
+	if err != nil || len(names) != 1 {
+		return "", err
+	}
+	return names[0], nil
+}
+
+// findWorkspaceMatches returns every cloma-managed sandbox whose recorded
+// workspace equals workspace, in registry (lexicographic) order.
+func findWorkspaceMatches(workspace string) ([]string, error) {
 	dir := filepath.Dir(registryPath("dummy"))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("failed to read sandbox registry: %w", err)
+		return nil, fmt.Errorf("failed to read sandbox registry: %w", err)
 	}
 
+	var names []string
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -517,8 +592,8 @@ func FindByWorkspace(workspace string) (string, error) {
 			continue // skip unreadable entries
 		}
 		if stored == workspace {
-			return name, nil
+			names = append(names, name)
 		}
 	}
-	return "", nil
+	return names, nil
 }

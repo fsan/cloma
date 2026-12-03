@@ -38,3 +38,20 @@ func TestWithAgent(t *testing.T) {
 		t.Errorf("WithAgent(%q): c.Agent = %q, want %q", "bogus", c.Agent, AgentClaude)
 	}
 }
+
+func TestSameWorkspacePath(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"/tmp/project", "/tmp/project", true},
+		{"/tmp/project/", "/tmp/project", true},
+		{"/tmp/./project", "/tmp/project", true},
+		{"/tmp/project", "/tmp/other", false},
+	}
+	for _, c := range cases {
+		if got := sameWorkspacePath(c.a, c.b); got != c.want {
+			t.Errorf("sameWorkspacePath(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}

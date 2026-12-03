@@ -2251,6 +2251,24 @@ code {
   color: var(--muted) !important;
 }
 
+.form-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 10px;
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.form-check input {
+  flex: none;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .form-grid {
   display: flex;
   flex-direction: column;

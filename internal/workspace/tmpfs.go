@@ -129,6 +129,64 @@ func UnmountTmpfs(path string) error {
 	return nil
 }
 
+// MoveTmpfsWorkspace moves a cloma-managed --tempfs workspace from the
+// location named after oldSandbox to the location named after newSandbox, so
+// that renaming a sandbox does not leave its ephemeral workspace under the old
+// name. The mount point / fallback directory name is derived from the sandbox
+// name (see CreateTmpfs), so it must follow a rename.
+//
+// It returns the (possibly unchanged) workspace path and whether a move
+// happened. When path is not a cloma ephemeral workspace named after
+// oldSandbox, it is returned untouched with moved=false and no error.
+//
+// A real tmpfs mount is relocated with `mount --move`, which needs the same
+// privileges CreateTmpfs needed to mount it; the plain /tmp fallback is renamed
+// with os.Rename. The move is atomic, so a failure leaves the original in place.
+func MoveTmpfsWorkspace(path, oldSandbox, newSandbox string) (newPath string, moved bool, err error) {
+	if path == "" || oldSandbox == "" || newSandbox == "" || oldSandbox == newSandbox {
+		return path, false, nil
+	}
+
+	cleanPath := filepath.Clean(path)
+	var base string
+	switch cleanPath {
+	case filepath.Join(TmpfsBaseDir(), oldSandbox):
+		base = TmpfsBaseDir()
+	case filepath.Join(tempDirBase, oldSandbox):
+		base = tempDirBase
+	default:
+		return path, false, nil
+	}
+
+	dest := filepath.Join(base, newSandbox)
+	if _, statErr := os.Stat(dest); statErr == nil {
+		return "", false, fmt.Errorf("cannot move ephemeral workspace %s: %s already exists", cleanPath, dest)
+	} else if !os.IsNotExist(statErr) {
+		return "", false, fmt.Errorf("cannot inspect ephemeral workspace destination %s: %w", dest, statErr)
+	}
+	if _, statErr := os.Stat(cleanPath); statErr != nil {
+		return "", false, fmt.Errorf("cannot move ephemeral workspace %s: %w", cleanPath, statErr)
+	}
+
+	if isMountPoint(cleanPath) {
+		// mount --move requires the destination directory to exist.
+		if mkErr := os.MkdirAll(dest, 0755); mkErr != nil {
+			return "", false, fmt.Errorf("failed to create ephemeral workspace mount point %s: %w", dest, mkErr)
+		}
+		if moveErr := runPrivileged("mount", "--move", cleanPath, dest); moveErr != nil {
+			// Best effort: remove the empty mount point we just created.
+			_ = os.Remove(dest)
+			return "", false, fmt.Errorf("failed to move tmpfs workspace %s to %s: %w", cleanPath, dest, moveErr)
+		}
+		return dest, true, nil
+	}
+
+	if renameErr := os.Rename(cleanPath, dest); renameErr != nil {
+		return "", false, fmt.Errorf("failed to move ephemeral workspace %s to %s: %w", cleanPath, dest, renameErr)
+	}
+	return dest, true, nil
+}
+
 // isChildOf reports whether path is a direct child of base (a single path
 // segment below base, without escaping it).
 func isChildOf(base, path string) bool {

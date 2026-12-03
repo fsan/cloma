@@ -80,6 +80,14 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	sandboxName := ""
 	if resolvedWorkspace != "" {
 		sandboxName = workspace.SandboxName(resolvedWorkspace)
+		// Match the other workspace-driven commands: if there is no record
+		// under the path-derived name, use a sandbox created from this folder
+		// under another name (e.g. renamed with `cloma rename`).
+		if stored, _ := sandbox.GetStoredWorkspace(sandboxName); stored == "" {
+			if found, _ := sandbox.FindUniqueByWorkspace(resolvedWorkspace); found != "" {
+				sandboxName = found
+			}
+		}
 	}
 
 	var checks []CheckResult
